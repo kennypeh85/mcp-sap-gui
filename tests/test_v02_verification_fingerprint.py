@@ -32,6 +32,14 @@ Coverage matrix (T-IDs match the live verification checklist):
 - T12 — F11/Save elicitation cancellation shape
 - T13 — audit middleware writes structured JSON
 
+Contract updates since the live run:
+
+- 2026-05-09 (6b1c94d): the default transaction policy was opened - no
+  transaction is blocked until a blocklist or allowlist is configured. T07 and
+  T08 now configure an explicit blocklist; what they verify (prefix handling
+  and the OK-code guard) is unchanged, and T06 additionally asserts the open
+  default.
+
 T01 is covered indirectly: every test in this file imports the server
 module and exercises the AuditMiddleware-wrapped tools.
 """
@@ -64,6 +72,17 @@ def srv():
     """Fresh server module with a clean SessionManager + default config."""
     srv_mod._session_mgr = SessionManager()
     srv_mod.config = srv_mod.ServerConfig()
+    yield srv_mod
+    srv_mod._session_mgr.shutdown()
+
+
+@pytest.fixture
+def blocked_srv():
+    """Fresh server module with an explicit blocklist (the server default is open)."""
+    srv_mod._session_mgr = SessionManager()
+    srv_mod.config = srv_mod.ServerConfig(
+        blocked_transactions=["SE80", "SU01", "SE16N", "PFCG"]
+    )
     yield srv_mod
     srv_mod._session_mgr.shutdown()
 
@@ -196,15 +215,20 @@ class TestT06T07TransactionPolicyContract:
         # MM03 must remain allowed for the live agent flow
         assert srv._is_transaction_blocked("MM03") is False
 
+    def test_t06_default_policy_blocks_nothing(self, srv):
+        # The default policy is open: nothing is blocked until a list is configured
+        for tcode in ("SE80", "SU01", "SE16N", "PFCG"):
+            assert srv._is_transaction_blocked(tcode) is False
+
     @pytest.mark.parametrize("blocked", ["SE80", "SU01", "SE16N", "PFCG"])
-    def test_t07_restricted_transactions_are_blocked(self, srv, blocked):
-        assert srv._is_transaction_blocked(blocked) is True
+    def test_t07_restricted_transactions_are_blocked(self, blocked_srv, blocked):
+        assert blocked_srv._is_transaction_blocked(blocked) is True
 
     @pytest.mark.asyncio
-    async def test_t07_execute_transaction_raises_with_policy_message(self, srv):
+    async def test_t07_execute_transaction_raises_with_policy_message(self, blocked_srv):
         ctx = _make_mock_ctx()
         with pytest.raises(ValueError, match="blocked by security policy"):
-            await srv.sap_execute_transaction("SE80", ctx)
+            await blocked_srv.sap_execute_transaction("SE80", ctx)
 
 
 # ===========================================================================
@@ -215,22 +239,22 @@ class TestT08OkCodeBypassContract:
     """Live scenario T08: okcd bypass blocked before COM."""
 
     @pytest.mark.asyncio
-    async def test_set_field_okcd_blocks_se80(self, srv):
+    async def test_set_field_okcd_blocks_se80(self, blocked_srv):
         ctx = _make_mock_ctx()
         with pytest.raises(
             ValueError,
             match="blocked by security policy.*command field",
         ):
-            await srv.sap_set_field(
+            await blocked_srv.sap_set_field(
                 "wnd[0]/tbar[0]/okcd", "/nSE80", ctx,
             )
 
     @pytest.mark.asyncio
-    async def test_set_field_okcd_blocks_full_path_variant(self, srv):
+    async def test_set_field_okcd_blocks_full_path_variant(self, blocked_srv):
         """Full /app/con[0]/ses[0]/... form is also covered."""
         ctx = _make_mock_ctx()
         with pytest.raises(ValueError, match="blocked by security policy"):
-            await srv.sap_set_field(
+            await blocked_srv.sap_set_field(
                 "/app/con[0]/ses[0]/wnd[0]/tbar[0]/okcd",
                 "/nSU01",
                 ctx,

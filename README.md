@@ -554,7 +554,7 @@ Full list with evidence and proposed fixes: **[docs/KNOWN-LIMITATIONS.md](docs/K
 
 ### "The tool is available, but the action is blocked"
 - Check whether the server is running with `--read-only`
-- Check whether the transaction is blocked by the default blocklist
+- Check whether the transaction is in the configured blocklist (the default blocklist is empty)
 - Check whether you started the server with `--allowed-transactions`
 
 ## Development

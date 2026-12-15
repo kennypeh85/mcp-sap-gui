@@ -42,6 +42,27 @@ def readonly_srv(mock_win32com):
     yield _server_mod
 
 
+# The server ships with an OPEN default: no transaction is blocked until a
+# blocklist or allowlist is configured. These are the entries that were blocked
+# by default before that policy was opened; tests that exercise the blocklist
+# logic configure them explicitly.
+RESTRICTED_TRANSACTIONS = [
+    "SU01", "SU10", "SU01D", "PFCG", "SU53", "SM21", "ST22", "SE16N",
+    "SE38", "SA38", "SE80", "STMS", "SCC4", "RZ10", "RZ11",
+    "SM36", "SM49", "SM59", "SM69",
+]
+
+
+@pytest.fixture
+def blocked_srv(mock_win32com):
+    """Configure the server module with an explicit blocklist."""
+    _server_mod._session_mgr = SessionManager()
+    _server_mod.config = _server_mod.ServerConfig(
+        blocked_transactions=list(RESTRICTED_TRANSACTIONS)
+    )
+    yield _server_mod
+
+
 # ===========================================================================
 # Transaction Blocking Tests
 # ===========================================================================
@@ -60,63 +81,80 @@ class TestTransactionBlocking:
         with pytest.raises(ValueError, match="Invalid SAP transaction code"):
             srv._normalize_transaction_code("MM03; DELETE")
 
-    def test_blocked_transaction_direct(self, srv):
-        """Default blocklist blocks SU01."""
-        assert srv._is_transaction_blocked("SU01") is True
+    def test_default_policy_is_open(self, srv):
+        """No transaction is blocked until a blocklist or allowlist is configured."""
+        assert srv.config.blocked_transactions == []
+        for tcode in ("SU01", "SE16N", "SE38", "SE80", "STMS", "RZ11", "SM69"):
+            assert srv._is_transaction_blocked(tcode) is False, (
+                f"{tcode} must not be blocked by the default policy"
+            )
 
-    def test_blocked_transaction_case_insensitive(self, srv):
+    @pytest.mark.asyncio
+    async def test_default_policy_executes_formerly_blocked_tcode(self, srv):
+        """With the open default, sap_execute_transaction reaches the controller for SU01."""
+        ctx = _make_mock_ctx()
+        mock_ctrl = MagicMock()
+        mock_ctrl.execute_transaction.return_value = {
+            "status": "success",
+            "transaction": "SU01",
+        }
+        with patch.object(srv, "_ctrl", return_value=mock_ctrl):
+            result = await srv.sap_execute_transaction("SU01", ctx)
+        mock_ctrl.execute_transaction.assert_called_once_with("SU01")
+        assert result == {"status": "success", "transaction": "SU01"}
+
+    def test_blocked_transaction_direct(self, blocked_srv):
+        """A configured blocklist blocks SU01."""
+        assert blocked_srv._is_transaction_blocked("SU01") is True
+
+    def test_blocked_transaction_case_insensitive(self, blocked_srv):
         """Blocklist check is case-insensitive."""
-        assert srv._is_transaction_blocked("su01") is True
-        assert srv._is_transaction_blocked("Su01") is True
+        assert blocked_srv._is_transaction_blocked("su01") is True
+        assert blocked_srv._is_transaction_blocked("Su01") is True
 
-    def test_blocked_with_n_prefix(self, srv):
+    def test_blocked_with_n_prefix(self, blocked_srv):
         """Stripping /N prefix still detects blocked transaction."""
-        assert srv._is_transaction_blocked("/NSU01") is True
-        assert srv._is_transaction_blocked("/nSU01") is True
+        assert blocked_srv._is_transaction_blocked("/NSU01") is True
+        assert blocked_srv._is_transaction_blocked("/nSU01") is True
 
-    def test_blocked_with_o_prefix(self, srv):
+    def test_blocked_with_o_prefix(self, blocked_srv):
         """Stripping /O prefix still detects blocked transaction."""
-        assert srv._is_transaction_blocked("/OSU01") is True
-        assert srv._is_transaction_blocked("/oSU01") is True
+        assert blocked_srv._is_transaction_blocked("/OSU01") is True
+        assert blocked_srv._is_transaction_blocked("/oSU01") is True
 
-    def test_blocked_with_star_prefix(self, srv):
+    def test_blocked_with_star_prefix(self, blocked_srv):
         """Stripping /* prefix still detects blocked transaction."""
-        assert srv._is_transaction_blocked("/*SU01") is True
-        assert srv._is_transaction_blocked("/*SE16N") is True
+        assert blocked_srv._is_transaction_blocked("/*SU01") is True
+        assert blocked_srv._is_transaction_blocked("/*SE16N") is True
 
-    def test_blocked_with_whitespace(self, srv):
+    def test_blocked_with_whitespace(self, blocked_srv):
         """Leading/trailing whitespace is stripped before checking."""
-        assert srv._is_transaction_blocked("  SU01") is True
-        assert srv._is_transaction_blocked("SU01  ") is True
-        assert srv._is_transaction_blocked(" /NSU01 ") is True
+        assert blocked_srv._is_transaction_blocked("  SU01") is True
+        assert blocked_srv._is_transaction_blocked("SU01  ") is True
+        assert blocked_srv._is_transaction_blocked(" /NSU01 ") is True
 
     def test_allowed_transaction(self, srv):
         """Non-blocked transactions are allowed."""
         assert srv._is_transaction_blocked("MM03") is False
         assert srv._is_transaction_blocked("VA01") is False
 
-    def test_removeprefix_does_not_corrupt_tcode(self, srv):
+    def test_removeprefix_does_not_corrupt_tcode(self, blocked_srv):
         """Verify removeprefix doesn't strip characters from transaction codes.
 
         The old lstrip("/N") would turn "NOTIF" into "OTIF" because lstrip
         strips individual characters, not the substring.
         """
-        assert srv._is_transaction_blocked("NOTIF") is False
-        assert srv._is_transaction_blocked("NOOP") is False
+        assert blocked_srv._is_transaction_blocked("NOTIF") is False
+        assert blocked_srv._is_transaction_blocked("NOOP") is False
         # SE16N IS in the blocklist - verify it's still correctly blocked
-        assert srv._is_transaction_blocked("SE16N") is True
+        assert blocked_srv._is_transaction_blocked("SE16N") is True
         # SE16 (without N suffix) is NOT in the blocklist
-        assert srv._is_transaction_blocked("SE16") is False
+        assert blocked_srv._is_transaction_blocked("SE16") is False
 
-    def test_all_default_blocked(self, srv):
-        """All default blocked transactions are correctly blocked."""
-        blocked = [
-            "SU01", "SU10", "SU01D", "PFCG", "SU53", "SM21", "ST22", "SE16N",
-            "SE38", "SA38", "SE80", "STMS", "SCC4", "RZ10", "RZ11",
-            "SM36", "SM49", "SM59", "SM69",
-        ]
-        for tcode in blocked:
-            assert srv._is_transaction_blocked(tcode) is True, f"{tcode} should be blocked"
+    def test_all_entries_blocked_when_blocklist_configured(self, blocked_srv):
+        """Every entry of a configured blocklist is blocked; by default none of them is."""
+        for tcode in RESTRICTED_TRANSACTIONS:
+            assert blocked_srv._is_transaction_blocked(tcode) is True, f"{tcode} should be blocked"
 
     def test_allowlist_mode(self, mock_win32com):
         """When allowed_transactions is set, only those are allowed."""
@@ -172,13 +210,13 @@ class TestTransactionBlocking:
         assert _srv._is_transaction_blocked("SE80") is True
         assert _srv._is_transaction_blocked("/n/scwm/mon") is True
 
-    def test_blocked_transaction_raises_valueerror(self, srv):
+    def test_blocked_transaction_raises_valueerror(self, blocked_srv):
         """sap_execute_transaction raises ValueError (not returns dict) for blocked tcodes."""
         ctx = _make_mock_ctx()
         with pytest.raises(ValueError, match="blocked by security policy"):
             import asyncio
             asyncio.new_event_loop().run_until_complete(
-                srv.sap_execute_transaction("SU01", ctx)
+                blocked_srv.sap_execute_transaction("SU01", ctx)
             )
 
     def test_allowlist_violation_raises_specific_error(self, mock_win32com):
@@ -212,31 +250,41 @@ class TestOkCodeBypassPrevention:
         assert srv._is_okcode_field("wnd[0]/usr/txtMATNR") is False
 
     @pytest.mark.asyncio
-    async def test_set_field_blocks_su01_on_okcd(self, srv):
+    async def test_set_field_blocks_su01_on_okcd(self, blocked_srv):
         """sap_set_field blocks SU01 when targeting the OK-code field."""
         ctx = _make_mock_ctx()
         with pytest.raises(ValueError, match="blocked by security policy"):
-            await srv.sap_set_field("wnd[0]/tbar[0]/okcd", "/nSU01", ctx)
+            await blocked_srv.sap_set_field("wnd[0]/tbar[0]/okcd", "/nSU01", ctx)
 
     @pytest.mark.asyncio
-    async def test_set_field_blocks_okcd_case_insensitive(self, srv):
+    async def test_set_field_blocks_okcd_case_insensitive(self, blocked_srv):
         """OK-code bypass check is case-insensitive."""
         ctx = _make_mock_ctx()
         with pytest.raises(ValueError, match="blocked by security policy"):
-            await srv.sap_set_field("wnd[0]/tbar[0]/okcd", "su01", ctx)
+            await blocked_srv.sap_set_field("wnd[0]/tbar[0]/okcd", "su01", ctx)
 
-    def test_check_okcode_bypass_matches_full_session_paths(self, srv):
+    def test_check_okcode_bypass_matches_full_session_paths(self, blocked_srv):
         """Full SAP element IDs ending in okcd should also be protected."""
         with pytest.raises(ValueError, match="blocked by security policy"):
-            srv._check_okcode_bypass(
+            blocked_srv._check_okcode_bypass(
                 "/app/con[0]/ses[0]/wnd[0]/tbar[0]/OKCD",
                 "/nSU01",
             )
 
-    def test_check_okcode_bypass_matches_alternate_command_fields(self, srv):
+    def test_check_okcode_bypass_matches_alternate_command_fields(self, blocked_srv):
         """Alternate command-field names should also be protected."""
         with pytest.raises(ValueError, match="blocked by security policy"):
-            srv._check_okcode_bypass("wnd[0]/usr/txtOK_CODE", "/nSU01")
+            blocked_srv._check_okcode_bypass("wnd[0]/usr/txtOK_CODE", "/nSU01")
+
+    def test_check_okcode_bypass_follows_the_open_default(self, srv):
+        """Without a configured list, restricted tcodes pass the OK-code guard as well."""
+        srv._check_okcode_bypass("wnd[0]/tbar[0]/okcd", "/nSU01")
+
+    def test_check_okcode_bypass_respects_the_allowlist(self, srv):
+        """In allowlist mode the OK-code guard reports the allowlist, not a blocklist."""
+        srv.config = srv.ServerConfig(allowed_transactions=["MM03"])
+        with pytest.raises(ValueError, match="not in the allowed transaction list"):
+            srv._check_okcode_bypass("wnd[0]/tbar[0]/okcd", "/nSU01")
 
     def test_check_okcode_bypass_ignores_non_transaction_values(self, srv):
         """Normal text entered into command-like fields should not trigger policy parsing."""
@@ -261,11 +309,11 @@ class TestOkCodeBypassPrevention:
             await srv.sap_set_field("wnd[0]/usr/txtFIELD", "SU01", ctx)
 
     @pytest.mark.asyncio
-    async def test_batch_fields_blocks_okcd(self, srv):
+    async def test_batch_fields_blocks_okcd(self, blocked_srv):
         """sap_set_batch_fields blocks blocked transactions on OK-code field."""
         ctx = _make_mock_ctx()
         with pytest.raises(ValueError, match="blocked by security policy"):
-            await srv.sap_set_batch_fields({
+            await blocked_srv.sap_set_batch_fields({
                 "wnd[0]/usr/txtFIELD": "hello",
                 "wnd[0]/tbar[0]/okcd": "/NSU01",
             }, ctx)
@@ -1483,10 +1531,7 @@ class TestServerConfig:
 
         assert config.read_only is False
         assert config.allowed_transactions is None
-        assert "SU01" in config.blocked_transactions
-        assert "SE16N" in config.blocked_transactions
-        assert "SE80" in config.blocked_transactions
-        assert "SM49" in config.blocked_transactions
+        assert config.blocked_transactions == []
         assert config.max_table_rows == 500
         assert config.default_language == "EN"
 
