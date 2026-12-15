@@ -695,6 +695,7 @@ class TestToolRegistration:
             "sap_get_session_info", "sap_disconnect",
             # Navigation
             "sap_execute_transaction", "sap_send_key", "sap_get_screen_info",
+            "sap_wait_for", "sap_window",
             # Field
             "sap_read_field", "sap_set_field", "sap_press_button",
             "sap_select_menu", "sap_select_checkbox", "sap_select_radio_button",
@@ -800,6 +801,7 @@ class TestToolRegistration:
             "sap_connect", "sap_connect_existing", "sap_list_connections",
             "sap_get_session_info", "sap_disconnect",
             "sap_get_screen_info", "sap_read_field",
+            "sap_wait_for", "sap_window",
             "sap_get_combobox_entries", "sap_read_textedit", "sap_read_table",
             "sap_get_alv_toolbar", "sap_get_column_info", "sap_get_current_cell",
             "sap_get_table_control_row_info", "sap_get_cell_info",
@@ -1934,6 +1936,561 @@ class TestSaveConfirmation:
 
         ctx.elicit.assert_not_called()
         mock_controller.send_vkey.assert_called_once()
+
+
+class TestPopupBlockedWrites:
+    """Writes behind an open popup return blocked_by_popup instead of being dropped by SAP."""
+
+    @staticmethod
+    def _popup(title="Confirm Action", texts=("Do you want to continue?",)):
+        return {
+            "popup_exists": True,
+            "window_id": "wnd[1]",
+            "title": title,
+            "texts": list(texts),
+            "buttons": [{"id": "wnd[1]/usr/btn0", "text": "Yes"}],
+            "classification": "confirmation",
+            "recommended_action": "confirm",
+        }
+
+    def _wired(self, srv, controller):
+        return (
+            patch.object(srv, "_ctrl", return_value=controller),
+            patch.object(srv, "_com", new_callable=lambda: lambda fn: _async_wrap(fn)),
+        )
+
+    @pytest.mark.asyncio
+    async def test_set_field_is_blocked_by_popup(self, srv):
+        ctx = _make_mock_ctx()
+        mock_controller = MagicMock()
+        mock_controller.get_popup_window.return_value = self._popup()
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await srv.sap_set_field("wnd[0]/usr/ctxtRS38M-PROGRAMM", "X", ctx)
+
+        assert result["status"] == "blocked_by_popup"
+        assert "sap_handle_popup" in result["error"]
+        assert result["popup"]["title"] == "Confirm Action"
+        assert result["popup"]["texts"] == ["Do you want to continue?"]
+        assert result["popup"]["recommended_action"] == "confirm"
+        mock_controller.set_field.assert_not_called()
+        mock_controller.get_popup_window.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_button_press_is_blocked_by_popup(self, srv):
+        ctx = _make_mock_ctx()
+        mock_controller = MagicMock()
+        mock_controller.get_popup_window.return_value = self._popup()
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await srv.sap_press_button("wnd[0]/tbar[0]/btn[11]", ctx)
+
+        assert result["status"] == "blocked_by_popup"
+        mock_controller.press_button.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_batch_fields_are_blocked_by_popup(self, srv):
+        ctx = _make_mock_ctx()
+        mock_controller = MagicMock()
+        mock_controller.get_popup_window.return_value = self._popup()
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await srv.sap_set_batch_fields({"wnd[0]/usr/ctxtFIELD": "1"}, ctx)
+
+        assert result["status"] == "blocked_by_popup"
+        mock_controller.set_batch_fields.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_write_into_the_popup_passes(self, srv):
+        ctx = _make_mock_ctx()
+        mock_controller = MagicMock()
+        mock_controller.get_popup_window.return_value = self._popup()
+        mock_controller.set_field.return_value = {"status": "success"}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await srv.sap_set_field("wnd[1]/usr/ctxtRSVAR-VARIANT", "X", ctx)
+
+        assert result == {"status": "success"}
+        mock_controller.set_field.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_button_without_popup_is_pressed(self, srv):
+        ctx = _make_mock_ctx()
+        mock_controller = MagicMock()
+        mock_controller.get_popup_window.return_value = {"popup_exists": False}
+        mock_controller.press_button.return_value = {"status": "pressed"}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await srv.sap_press_button("wnd[0]/tbar[0]/btn[11]", ctx)
+
+        assert result == {"status": "pressed"}
+        mock_controller.press_button.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_unreadable_popup_state_does_not_block(self, srv):
+        ctx = _make_mock_ctx()
+        mock_controller = MagicMock()
+        mock_controller.get_popup_window.side_effect = RuntimeError("no answer")
+        mock_controller.press_button.return_value = {"status": "pressed"}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await srv.sap_press_button("wnd[0]/tbar[0]/btn[11]", ctx)
+
+        assert result == {"status": "pressed"}
+
+
+class TestDeleteKeyGuard:
+    """Shift+F2 is refused on screens where it deletes without a confirmation dialog."""
+
+    REASON = "Shift+F2 on the SE38 initial screen deletes 'ZTEST' without a confirmation dialog"
+
+    def _wired(self, srv, controller):
+        return (
+            patch.object(srv, "_ctrl", return_value=controller),
+            patch.object(srv, "_com", new_callable=lambda: lambda fn: _async_wrap(fn)),
+        )
+
+    @pytest.mark.asyncio
+    async def test_shift_f2_on_delete_screen_is_refused(self, srv):
+        ctx = _make_mock_ctx()
+        mock_controller = MagicMock()
+        mock_controller.deletion_guard_reason.return_value = self.REASON
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            with pytest.raises(ValueError, match="confirm=true") as excinfo:
+                await srv.sap_send_key("Shift+F2", ctx)
+
+        assert "deletes 'ZTEST'" in str(excinfo.value)
+        mock_controller.send_vkey.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_shift_f2_with_confirm_is_sent(self, srv):
+        ctx = _make_mock_ctx()
+        mock_controller = MagicMock()
+        mock_controller.send_vkey.return_value = {"status": "success"}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            await srv.sap_send_key("Shift+F2", ctx, confirm=True)
+
+        mock_controller.send_vkey.assert_called_once()
+        mock_controller.deletion_guard_reason.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_shift_f2_on_other_screen_is_sent(self, srv):
+        ctx = _make_mock_ctx()
+        mock_controller = MagicMock()
+        mock_controller.deletion_guard_reason.return_value = ""
+        mock_controller.send_vkey.return_value = {"status": "success"}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await srv.sap_send_key("Shift+F2", ctx)
+
+        assert result == {"status": "success"}
+        mock_controller.send_vkey.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_shift_f2_is_refused_when_the_screen_cannot_be_verified(self, srv):
+        ctx = _make_mock_ctx()
+        mock_controller = MagicMock()
+        mock_controller.deletion_guard_reason.side_effect = srv.SAPGUIError(
+            "SAP session is busy processing a previous request."
+        )
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            with pytest.raises(ValueError, match="could not be verified"):
+                await srv.sap_send_key("Shift+F2", ctx)
+
+        mock_controller.send_vkey.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_other_keys_do_not_consult_the_guard(self, srv):
+        ctx = _make_mock_ctx()
+        mock_controller = MagicMock()
+        mock_controller.send_vkey.return_value = {"status": "success"}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            await srv.sap_send_key("F3", ctx)
+
+        mock_controller.deletion_guard_reason.assert_not_called()
+        mock_controller.send_vkey.assert_called_once()
+
+
+class TestWaitFor:
+    """sap_wait_for: busy handling and the optional conditions."""
+
+    def _wired(self, srv, controller):
+        return (
+            patch.object(srv, "_ctrl", return_value=controller),
+            patch.object(srv, "_com", new_callable=lambda: lambda fn: _async_wrap(fn)),
+        )
+
+    @pytest.mark.asyncio
+    async def test_returns_as_soon_as_sap_is_not_busy(self, srv):
+        mock_controller = MagicMock()
+        mock_controller.get_screen_info.return_value = {"transaction": "SE38", "message": ""}
+        mock_controller.get_popup_window.return_value = {"popup_exists": False}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await srv.sap_wait_for(_make_mock_ctx())
+
+        assert result["timed_out"] is False
+        assert result["timed_out_reason"] is None
+        assert result["conditions"] == {}
+        assert result["popup"] == {"popup_exists": False}
+        assert result["screen"]["transaction"] == "SE38"
+        assert mock_controller.get_screen_info.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_waits_for_a_busy_session(self, srv):
+        mock_controller = MagicMock()
+        reads = {"n": 0}
+
+        def screen_info():
+            reads["n"] += 1
+            if reads["n"] <= 2:
+                raise srv.SAPGUIError(
+                    "SAP session is busy processing a previous request. Wait and retry."
+                )
+            return {"transaction": "SE38", "message": "ready"}
+
+        mock_controller.get_screen_info.side_effect = screen_info
+        mock_controller.get_popup_window.return_value = {"popup_exists": False}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch, patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await srv.sap_wait_for(_make_mock_ctx(), busy_timeout=5, poll_interval=0.01)
+
+        assert result["screen"]["message"] == "ready"
+        assert reads["n"] == 3
+
+    @pytest.mark.asyncio
+    async def test_busy_timeout_is_an_error(self, srv):
+        mock_controller = MagicMock()
+        mock_controller.get_screen_info.side_effect = srv.SAPGUIError(
+            "SAP session is busy processing a previous request. Wait and retry."
+        )
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch, patch("asyncio.sleep", new_callable=AsyncMock):
+            with pytest.raises(srv.SAPGUIError, match="still busy"):
+                await srv.sap_wait_for(_make_mock_ctx(), busy_timeout=0, poll_interval=0.01)
+
+    @pytest.mark.asyncio
+    async def test_other_errors_are_not_retried(self, srv):
+        mock_controller = MagicMock()
+        mock_controller.get_screen_info.side_effect = srv.SAPGUIError("Not connected")
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch, patch("asyncio.sleep", new_callable=AsyncMock) as sleeper:
+            with pytest.raises(srv.SAPGUIError, match="Not connected"):
+                await srv.sap_wait_for(_make_mock_ctx(), busy_timeout=5, poll_interval=0.01)
+
+        sleeper.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_screen_change_condition(self, srv):
+        mock_controller = MagicMock()
+        mock_controller.get_screen_info.side_effect = [
+            {"transaction": "SE38", "message": ""},
+            {"transaction": "SE38", "message": ""},
+            {"transaction": "SA38", "message": ""},
+        ]
+        mock_controller.get_popup_window.return_value = {"popup_exists": False}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch, patch("asyncio.sleep", new_callable=AsyncMock) as sleeper:
+            result = await srv.sap_wait_for(
+                _make_mock_ctx(), screen_change=True, timeout=5, poll_interval=0.01
+            )
+
+        assert result["timed_out"] is False
+        assert result["conditions"]["screen_change"] is True
+        assert result["screen"]["transaction"] == "SA38"
+        assert sleeper.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_condition_timeout_is_reported(self, srv):
+        mock_controller = MagicMock()
+        mock_controller.get_screen_info.return_value = {"transaction": "SE38", "message": ""}
+        mock_controller.get_popup_window.return_value = {"popup_exists": False}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await srv.sap_wait_for(
+                _make_mock_ctx(), screen_change=True, timeout=0.03, poll_interval=0.01
+            )
+
+        assert result["timed_out"] is True
+        assert result["timed_out_reason"] == "condition_not_met"
+        assert result["conditions"] == {"screen_change": False}
+        assert result["screen"]["transaction"] == "SE38"
+
+    @pytest.mark.asyncio
+    async def test_previous_screen_is_the_reference(self, srv):
+        """SAP finished before this call: the screen already differs from the previous screen."""
+        mock_controller = MagicMock()
+        mock_controller.get_screen_info.return_value = {"transaction": "SA38", "message": ""}
+        mock_controller.get_popup_window.return_value = {"popup_exists": False}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch, patch("asyncio.sleep", new_callable=AsyncMock) as sleeper:
+            result = await srv.sap_wait_for(
+                _make_mock_ctx(),
+                screen_change=True,
+                status_change=True,
+                previous_screen={"transaction": "SE38", "message": "Enter a program name"},
+            )
+
+        assert result["timed_out"] is False
+        assert result["conditions"] == {"screen_change": True, "status_change": True}
+        assert result["screen"]["transaction"] == "SA38"
+        sleeper.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_previous_screen_that_still_matches_waits(self, srv):
+        mock_controller = MagicMock()
+        mock_controller.get_screen_info.return_value = {"transaction": "SE38", "message": ""}
+        mock_controller.get_popup_window.return_value = {"popup_exists": False}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await srv.sap_wait_for(
+                _make_mock_ctx(),
+                screen_change=True,
+                timeout=0.03,
+                poll_interval=0.01,
+                previous_screen={"transaction": "SE38", "message": ""},
+            )
+
+        assert result["timed_out"] is True
+        assert result["conditions"] == {"screen_change": False}
+
+    @pytest.mark.asyncio
+    async def test_busy_again_during_the_wait_is_reported(self, srv):
+        mock_controller = MagicMock()
+        mock_controller.get_screen_info.side_effect = [
+            {"transaction": "SE38", "message": ""},
+            srv.SAPGUIError("SAP session is busy processing a previous request. Wait and retry."),
+            srv.SAPGUIError("SAP session is busy processing a previous request. Wait and retry."),
+        ]
+        mock_controller.get_popup_window.return_value = {"popup_exists": False}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await srv.sap_wait_for(
+                _make_mock_ctx(), screen_change=True, timeout=0.03, poll_interval=0.01
+            )
+
+        assert result["timed_out"] is True
+        assert result["timed_out_reason"] == "sap_still_busy"
+        assert result["conditions"] == {"screen_change": False}
+        assert result["screen"]["transaction"] == "SE38"
+
+    @pytest.mark.asyncio
+    async def test_error_dict_that_says_busy_is_retried(self, srv):
+        """The controller answers a failed read with an error dict, not an exception."""
+        mock_controller = MagicMock()
+        busy = {
+            "error": True,
+            "message": (
+                "Could not read screen information: "
+                "SAP session is busy processing a previous request."
+            ),
+        }
+        mock_controller.get_screen_info.side_effect = [
+            busy,
+            busy,
+            {"transaction": "SE38", "message": "ready"},
+        ]
+        mock_controller.get_popup_window.return_value = {"popup_exists": False}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch, patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await srv.sap_wait_for(_make_mock_ctx(), busy_timeout=5, poll_interval=0.01)
+
+        assert result["screen"]["message"] == "ready"
+        assert mock_controller.get_screen_info.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_error_dict_for_other_errors_is_returned_at_once(self, srv):
+        mock_controller = MagicMock()
+        mock_controller.get_screen_info.return_value = {
+            "error": True,
+            "message": "Could not read screen information: Not connected",
+        }
+        mock_controller.get_popup_window.return_value = {"popup_exists": False}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch, patch("asyncio.sleep", new_callable=AsyncMock) as sleeper:
+            result = await srv.sap_wait_for(_make_mock_ctx(), busy_timeout=5, poll_interval=0.01)
+
+        assert result["screen"]["error"] is True
+        assert mock_controller.get_screen_info.call_count == 1
+        sleeper.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_through_the_real_controller(self, srv):
+        """Real controller: Busy raises inside it, the status bar carries the message."""
+        from mcp_sap_gui.sap_controller import SAPGUIController
+
+        controller = SAPGUIController()
+        session = MagicMock()
+        session.Busy = True
+        session.Info.Transaction = "SE38"
+        session.Info.Program = "SAPLSE38"
+        session.Info.ScreenNumber = 110
+        session.ActiveWindow.Id = "wnd[0]"
+        elements = {
+            "wnd[0]": MagicMock(Text="ABAP Editor: Initial Screen"),
+            "wnd[0]/sbar": MagicMock(
+                Text="Program ZTEST saved", MessageType="S", MessageId="ED", MessageNumber="101"
+            ),
+        }
+
+        def find_by_id(element_id, _elements=elements):
+            if element_id not in _elements:
+                raise Exception("Element not found")
+            return _elements[element_id]
+
+        session.findById.side_effect = find_by_id
+        controller._session = session
+        controller._owns_session = False
+        ctrl_patch, com_patch = self._wired(srv, controller)
+
+        def release(*_args):
+            session.Busy = False
+
+        with ctrl_patch, com_patch, patch("asyncio.sleep", new_callable=AsyncMock) as sleeper:
+            sleeper.side_effect = release
+            result = await srv.sap_wait_for(
+                _make_mock_ctx(),
+                busy_timeout=5,
+                poll_interval=0.01,
+                status_change=True,
+                previous_screen={
+                    "transaction": "SE38",
+                    "program": "SAPLSE38",
+                    "screen_number": 110,
+                    "active_window": "wnd[0]",
+                    "title": "ABAP Editor: Initial Screen",
+                    "message": "",
+                },
+            )
+
+        assert sleeper.await_count == 1
+        assert result["timed_out"] is False
+        assert result["conditions"] == {"status_change": True}
+        assert result["screen"]["message"] == "Program ZTEST saved"
+        assert result["screen"]["message_type"] == "S"
+        assert result["popup"] == {"popup_exists": False}
+
+    @pytest.mark.asyncio
+    async def test_popup_condition(self, srv):
+        mock_controller = MagicMock()
+        mock_controller.get_screen_info.return_value = {"transaction": "SE38", "message": ""}
+        mock_controller.get_popup_window.side_effect = [
+            {"popup_exists": False},
+            {"popup_exists": False},
+            {"popup_exists": True, "window_id": "wnd[1]", "title": "Information"},
+        ]
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch, patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await srv.sap_wait_for(_make_mock_ctx(), popup=True, timeout=5,
+                                            poll_interval=0.01)
+
+        assert result["timed_out"] is False
+        assert result["conditions"]["popup"] is True
+        assert result["popup"]["window_id"] == "wnd[1]"
+
+    @pytest.mark.asyncio
+    async def test_no_popup_condition(self, srv):
+        mock_controller = MagicMock()
+        mock_controller.get_screen_info.return_value = {"transaction": "SE38", "message": ""}
+        mock_controller.get_popup_window.return_value = {"popup_exists": False}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await srv.sap_wait_for(_make_mock_ctx(), no_popup=True)
+
+        assert result["conditions"]["no_popup"] is True
+
+    @pytest.mark.asyncio
+    async def test_status_change_condition(self, srv):
+        mock_controller = MagicMock()
+        mock_controller.get_screen_info.side_effect = [
+            {"transaction": "SE38", "message": "Enter a program name"},
+            {"transaction": "SE38", "message": "Program ZTEST saved"},
+        ]
+        mock_controller.get_popup_window.return_value = {"popup_exists": False}
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch, patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await srv.sap_wait_for(
+                _make_mock_ctx(), status_change=True, timeout=5, poll_interval=0.01
+            )
+
+        assert result["timed_out"] is False
+        assert result["conditions"]["status_change"] is True
+        assert result["screen"]["message"] == "Program ZTEST saved"
+
+
+class TestWindowTool:
+    """sap_window: window state of the attached session."""
+
+    def _wired(self, srv, controller):
+        return (
+            patch.object(srv, "_ctrl", return_value=controller),
+            patch.object(srv, "_com", new_callable=lambda: lambda fn: _async_wrap(fn)),
+        )
+
+    @pytest.mark.asyncio
+    async def test_action_reaches_the_controller(self, srv):
+        mock_controller = MagicMock()
+        mock_controller.set_window_state.return_value = {
+            "maximized": True, "minimized": False, "changed": {"maximized": [False, True]}
+        }
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await srv.sap_window(_make_mock_ctx(), "maximize")
+
+        mock_controller.set_window_state.assert_called_once_with("maximize")
+        assert result["maximized"] is True
+        assert result["changed"] == {"maximized": [False, True]}
+
+    @pytest.mark.asyncio
+    async def test_default_action_only_reads_the_state(self, srv):
+        mock_controller = MagicMock()
+        ctrl_patch, com_patch = self._wired(srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            await srv.sap_window(_make_mock_ctx())
+
+        mock_controller.set_window_state.assert_called_once_with("state")
+
+    @pytest.mark.asyncio
+    async def test_window_state_is_available_in_read_only_mode(self, readonly_srv):
+        mock_controller = MagicMock()
+        mock_controller.set_window_state.return_value = {"minimized": True}
+        ctrl_patch, com_patch = self._wired(readonly_srv, mock_controller)
+
+        with ctrl_patch, com_patch:
+            result = await readonly_srv.sap_window(_make_mock_ctx(), "state")
+
+        assert result == {"minimized": True}
 
 
 async def _async_wrap(fn):

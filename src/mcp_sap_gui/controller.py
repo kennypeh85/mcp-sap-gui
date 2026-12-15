@@ -20,6 +20,12 @@ from .models import (
 
 logger = logging.getLogger(__name__)
 
+# Initial screens where Shift+F2 deletes the entered object without asking
+_DELETE_INITIAL_SCREEN_FIELDS = {
+    "SE38": "wnd[0]/usr/ctxtRS38M-PROGRAMM",
+    "SE11": "wnd[0]/usr/txtRSRD1-TBMA_VAL",
+}
+
 
 _WINDOW_ID_RE = re.compile(r"^wnd\[(\d+)\]$")
 _NORMALIZED_WND_PATH_RE = re.compile(r"(?:^|/)(wnd\[\d+\].*)$")
@@ -225,7 +231,23 @@ class SAPGUIControllerBase:
         )
         result = dict(context)
         result["error"] = self._sanitize_error_message(exc, fallback)
+        hint = self._not_found_hint(exc, context)
+        if hint:
+            result["hint"] = hint
         return result
+
+    def _not_found_hint(self, exc: Exception, context: Dict[str, Any]) -> str:
+        """Explain the window-state cause when a toolbar, button or menu element is not found."""
+        if "not found" not in str(exc).lower():
+            return ""
+        targets = " ".join(str(value) for value in context.values() if isinstance(value, str))
+        if not any(token in targets for token in ("/tbar[", "/btn[", "/mbar")):
+            return ""
+        return (
+            "When the SAP window is minimized or small, toolbar buttons move into "
+            "an overflow that the scripting API cannot reach. Call "
+            "sap_window with action 'maximize' and retry."
+        )
 
     def _require_session(self):
         """Ensure we have an active session that is not busy."""
@@ -331,25 +353,36 @@ class SAPGUIControllerBase:
         """
         try:
             app = self._get_application()
+            connection_count = app.Children.Count
 
-            if app.Children.Count == 0:
+            if connection_count == 0:
                 raise SAPGUIError("No SAP connections found")
 
-            if connection_index >= app.Children.Count:
+            if connection_index < 0 or connection_index >= connection_count:
                 raise SAPGUIError(
                     f"Connection index {connection_index} out of range. "
-                    f"Available: 0-{app.Children.Count - 1}"
+                    f"Available: 0-{connection_count - 1}"
                 )
 
-            self._connection = app.Children(connection_index)
+            connection = app.Children(connection_index)
+            if self._is_scripting_disabled(connection):
+                raise SAPGUIError(self._scripting_disabled_hint(connection_index))
 
-            if session_index >= self._connection.Children.Count:
+            session_count = connection.Children.Count
+            if session_count == 0:
+                raise SAPGUIError(
+                    f"Connection {self._describe_connection(connection, connection_index)} "
+                    "has no session: it is an open Logon entry that is not logged on. "
+                    + self._attachable_sessions_hint(app)
+                )
+            if session_index < 0 or session_index >= session_count:
                 raise SAPGUIError(
                     f"Session index {session_index} out of range. "
-                    f"Available: 0-{self._connection.Children.Count - 1}"
+                    f"Available: 0-{session_count - 1}"
                 )
 
-            self._session = self._connection.Children(session_index)
+            self._connection = connection
+            self._session = connection.Children(session_index)
             self._owns_session = False
 
             logger.info(f"Connected to existing session {connection_index}/{session_index}")
@@ -366,6 +399,57 @@ class SAPGUIControllerBase:
                 exc_info=logger.isEnabledFor(logging.DEBUG),
             )
             raise SAPGUIError("Failed to connect to the requested SAP session.")
+
+    def _describe_connection(self, connection: Any, index: int) -> str:
+        """Name a connection by index and, when SAP reports one, its description."""
+        try:
+            description = str(connection.Description or "").strip()
+        except Exception:
+            description = ""
+        name = f"connection {index}"
+        return f"{name} ({description})" if description else name
+
+    def _is_scripting_disabled(self, connection: Any) -> bool:
+        """Return True when SAP reports scripting as disabled for a connection."""
+        try:
+            # strictly True: a missing or unreadable property must not look like "disabled"
+            return connection.DisabledByServer is True
+        except Exception:
+            return False
+
+    def _scripting_disabled_hint(self, connection_index: int) -> str:
+        """Explain why a connection cannot be scripted and how to change it."""
+        return (
+            f"Scripting is disabled for connection {connection_index}. "
+            "sapgui/user_scripting applies only to connections opened after it "
+            "was set: open a new connection, or ask the user to enable the "
+            "parameter (RZ11) and reconnect."
+        )
+
+    def _attachable_sessions_hint(self, app: Any) -> str:
+        """List the sessions that can be attached, skipping connections without one."""
+        parts = []
+        for i in range(app.Children.Count):
+            connection = app.Children(i)
+            if self._is_scripting_disabled(connection):
+                continue
+            try:
+                session_count = connection.Children.Count
+            except Exception:
+                continue
+            for j in range(session_count):
+                try:
+                    session = connection.Children(j)
+                    info = session.Info
+                    parts.append(
+                        f"connection {i} / session {j} ({info.SystemName} client "
+                        f"{info.Client}, user {info.User}, transaction {info.Transaction})"
+                    )
+                except Exception:
+                    continue
+        if not parts:
+            return ""
+        return "Sessions to attach to: " + "; ".join(parts) + "."
 
     def disconnect(self):
         """Detach from the current SAP session.
@@ -716,3 +800,31 @@ class SAPGUIControllerBase:
             return True
         except Exception:
             return False
+
+    def deletion_guard_reason(self) -> str:
+        """Describe what Shift+F2 deletes on the current screen.
+
+        Returns an empty string when the current screen is not one of the
+        object initial screens where Shift+F2 deletes without a confirmation
+        dialog (SE38 program entry, SE11 dictionary entry).
+        """
+        self._require_session()
+        field_id = _DELETE_INITIAL_SCREEN_FIELDS.get(self._current_transaction())
+        if not field_id:
+            return ""
+        try:
+            element = self._session.findById(field_id)
+            object_name = str(getattr(element, "Text", "") or "").strip()
+        except Exception:
+            return ""
+        return (
+            f"Shift+F2 on the {self._current_transaction()} initial screen deletes "
+            f"'{object_name or 'the entered object'}' without a confirmation dialog"
+        )
+
+    def _current_transaction(self) -> str:
+        """Return the current transaction code in upper case ('' when unavailable)."""
+        try:
+            return str(self._session.Info.Transaction or "").strip().upper()
+        except Exception:
+            return ""

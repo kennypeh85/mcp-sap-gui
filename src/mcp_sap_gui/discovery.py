@@ -6,6 +6,7 @@ screenshot capabilities for the SAP GUI controller.
 """
 
 import logging
+import time
 from typing import Any, Dict, List
 
 from .models import SAPGUIError, ScreenElement
@@ -268,6 +269,8 @@ class DiscoveryMixin:
 
     _CONFIRM_PATTERNS = ("ok", "yes", "continue", "confirm", "execute", "save")
     _CANCEL_PATTERNS = ("cancel", "no", "abort", "close", "back")
+    # Keys tried one after another to cancel a popup that has no cancel button
+    _CANCEL_KEY_LADDER = ((12, "F12"), (3, "F3"), (15, "Shift+F3"))
 
     def _match_button(
         self, buttons: List[Dict[str, Any]], patterns: tuple,
@@ -361,17 +364,25 @@ class DiscoveryMixin:
             popup["action"] = action + "ed" if action != "press" else "pressed"
             popup["button_pressed"] = btn.get("text") or btn.get("tooltip")
         else:
-            # Fallback: send VKey to the popup window
-            try:
-                self._find_window(popup_id).sendVKey(fallback_vkey)
-            except Exception as e:
-                popup["action"] = "error"
-                popup["error"] = f"Failed to send key: {e}"
-                return popup
-            popup["action"] = action + "ed"
-            popup["button_pressed"] = (
-                "Enter (fallback)" if fallback_vkey == 0 else "F12 (fallback)"
-            )
+            # Fallback: no button matched, so send a key to the popup window
+            if action == "cancel":
+                outcome = self._cancel_with_key_ladder(popup_id)
+                popup["keys_tried"] = outcome["keys_tried"]
+                if outcome["error"]:
+                    popup["action"] = "error"
+                    popup["error"] = outcome["error"]
+                    return popup
+                popup["action"] = "canceled"
+                popup["button_pressed"] = outcome["button_pressed"]
+            else:
+                try:
+                    self._find_window(popup_id).sendVKey(fallback_vkey)
+                except Exception as e:
+                    popup["action"] = "error"
+                    popup["error"] = f"Failed to send key: {e}"
+                    return popup
+                popup["action"] = action + "ed"
+                popup["button_pressed"] = "Enter (fallback)"
 
         # Return updated screen state after the action
         try:
@@ -387,6 +398,51 @@ class DiscoveryMixin:
             pass
 
         return popup
+
+    def _cancel_with_key_ladder(self, popup_id: str) -> Dict[str, Any]:
+        """Cancel a popup that has no cancel button, trying one key after another.
+
+        Some dialogs reject F12 with 'The virtual key is not enabled'. After each
+        key the popup is checked; the next key is only sent when the popup is
+        still open, so no key ever reaches the screen behind a closed popup.
+        """
+        tried = []
+        for vkey, label in self._CANCEL_KEY_LADDER:
+            try:
+                self._find_window(popup_id).sendVKey(vkey)
+            except Exception as e:
+                tried.append(f"{label}: {self._sanitize_error_message(e, 'key not enabled')}")
+                continue
+            state = self._popup_state_after_key()
+            if state == "closed":
+                return {"button_pressed": f"{label} (fallback)", "keys_tried": tried, "error": ""}
+            if state == "unknown":
+                tried.append(f"{label}: sent, popup state unknown")
+                return {
+                    "button_pressed": "",
+                    "keys_tried": tried,
+                    "error": f"{label} was sent but the popup state could not be verified; "
+                             "read it again with sap_get_popup_window",
+                }
+            tried.append(f"{label}: popup still open")
+        return {
+            "button_pressed": "",
+            "keys_tried": tried,
+            "error": "Could not cancel the popup: " + "; ".join(tried),
+        }
+
+    def _popup_state_after_key(self) -> str:
+        """Return 'closed', 'open' or 'unknown' (SAP busy or not answering)."""
+        last_error: Exception | None = None
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.4)
+            try:
+                return "open" if self.get_popup_window().get("popup_exists") is True else "closed"
+            except Exception as e:
+                last_error = e
+        logger.warning("Popup state not readable after cancel key: %s", last_error)
+        return "unknown"
 
     # =========================================================================
     # Toolbar Discovery

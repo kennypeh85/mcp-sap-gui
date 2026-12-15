@@ -3936,13 +3936,92 @@ class TestHandlePopup:
     def test_cancel_falls_back_to_f12(self):
         """Cancel falls back to F12 when no cancel button found."""
         controller = self._make_controller_with_session()
-        self._setup_popup(controller, buttons=[], texts=["Info"])
+        self._setup_popup(controller, buttons=[], texts=["Info"], close_on_action=True)
         controller.get_screen_info = MagicMock(return_value={"active_window": "wnd[0]"})
 
         result = controller.handle_popup("cancel")
 
         assert result["action"] == "canceled"
         assert "F12" in result["button_pressed"]
+        assert result["popup_closed"] is True
+
+    def _setup_popup_with_key_control(self, controller, rejected=(), closes_on=(),
+                                      busy_after_key=False):
+        """Popup without buttons; sendVKey is controlled per key number."""
+        state = {"open": True, "keys": []}
+        wnd1 = MagicMock()
+        wnd1.Text = "Delete Program"
+        usr = MagicMock()
+        usr.Children.Count = 0
+        tbar = MagicMock()
+        tbar.Children.Count = 0
+
+        def send_vkey(key):
+            state["keys"].append(key)
+            if key in rejected:
+                raise Exception("The virtual key is not enabled")
+            if busy_after_key:
+                controller._session.Busy = True
+            if key in closes_on:
+                state["open"] = False
+
+        wnd1.sendVKey.side_effect = send_vkey
+
+        def find_by_id(elem_id):
+            if elem_id.startswith("wnd[1]"):
+                if not state["open"]:
+                    raise Exception("not found")
+                if elem_id == "wnd[1]":
+                    return wnd1
+                if elem_id == "wnd[1]/usr":
+                    return usr
+                if elem_id.startswith("wnd[1]/tbar"):
+                    return tbar
+            raise Exception(f"not found: {elem_id}")
+
+        controller._session.findById = MagicMock(side_effect=find_by_id)
+        controller.get_screen_info = MagicMock(return_value={"active_window": "wnd[0]"})
+        return state
+
+    def test_cancel_ladder_moves_on_when_f12_is_rejected(self):
+        """A dialog that rejects F12 is cancelled with the next key of the ladder."""
+        controller = self._make_controller_with_session()
+        state = self._setup_popup_with_key_control(
+            controller, rejected=(12, 3), closes_on=(15,)
+        )
+
+        result = controller.handle_popup("cancel")
+
+        assert result["action"] == "canceled"
+        assert result["button_pressed"] == "Shift+F3 (fallback)"
+        assert state["keys"] == [12, 3, 15]
+        assert result["keys_tried"][0].startswith("F12: ")
+        assert result["popup_closed"] is True
+
+    def test_cancel_reports_popup_that_stays_open(self):
+        """No key of the ladder closing the popup is an error, not a cancel."""
+        controller = self._make_controller_with_session()
+        state = self._setup_popup_with_key_control(controller)
+
+        result = controller.handle_popup("cancel")
+
+        assert result["action"] == "error"
+        assert "Could not cancel the popup" in result["error"]
+        assert state["keys"] == [12, 3, 15]
+        assert result["keys_tried"] == [
+            "F12: popup still open", "F3: popup still open", "Shift+F3: popup still open",
+        ]
+
+    def test_cancel_sends_no_further_key_when_state_is_unknown(self):
+        """After a sent key the popup state is unreadable: stop instead of pressing on."""
+        controller = self._make_controller_with_session()
+        state = self._setup_popup_with_key_control(controller, busy_after_key=True)
+        with patch("mcp_sap_gui.discovery.time.sleep"):
+            result = controller.handle_popup("cancel")
+
+        assert result["action"] == "error"
+        assert "could not be verified" in result["error"]
+        assert state["keys"] == [12]
 
     def test_press_by_text(self):
         """Press mode finds button by text match."""
@@ -4020,4 +4099,480 @@ class TestHandlePopup:
 
         with pytest.raises(ValueError, match="button_text is required"):
             controller.handle_popup("press", "")
+
+
+class TestAttachErrors:
+    """Attach errors name the cause: empty connections, disabled scripting, bad index."""
+
+    @staticmethod
+    def _connection(sessions, description="", disabled=False):
+        connection = MagicMock()
+        connection.Description = description
+        connection.DisabledByServer = disabled
+        connection.Children.Count = len(sessions)
+        connection.Children.side_effect = lambda i: sessions[i]
+        return connection
+
+    @staticmethod
+    def _session(system="S4H", client="100", user="KENNY", transaction="SE38"):
+        session = MagicMock()
+        session.Info.SystemName = system
+        session.Info.Client = client
+        session.Info.User = user
+        session.Info.Transaction = transaction
+        return session
+
+    def _controller(self, connections):
+        from mcp_sap_gui.sap_controller import SAPGUIController
+
+        app = MagicMock()
+        app.Children.Count = len(connections)
+        app.Children.side_effect = lambda i: connections[i]
+        controller = SAPGUIController()
+        controller._application = app
+        controller.get_session_info = MagicMock(return_value={"system_name": "DEV"})
+        return controller
+
+    def test_connection_without_session_names_the_attachable_sessions(self):
+        from mcp_sap_gui.models import SAPGUIError
+
+        empty = self._connection([], description="S4H|appserver")
+        live = self._connection([self._session()])
+        controller = self._controller([empty, live])
+
+        with pytest.raises(SAPGUIError) as excinfo:
+            controller.connect_to_existing_session(0, 0)
+
+        message = str(excinfo.value)
+        assert "connection 0 (S4H|appserver) has no session" in message
+        assert "Sessions to attach to: connection 1 / session 0 " in message
+        assert "(S4H client 100, user KENNY, transaction SE38)" in message
+        assert controller._session is None
+
+    def test_negative_connection_index_is_out_of_range(self):
+        from mcp_sap_gui.models import SAPGUIError
+
+        controller = self._controller([self._connection([self._session()])])
+
+        with pytest.raises(SAPGUIError, match="out of range. Available: 0-0"):
+            controller.connect_to_existing_session(-1, 0)
+
+    def test_negative_session_index_is_out_of_range(self):
+        from mcp_sap_gui.models import SAPGUIError
+
+        controller = self._controller([self._connection([self._session()])])
+
+        with pytest.raises(SAPGUIError, match="Session index -1 out of range"):
+            controller.connect_to_existing_session(0, -1)
+
+    def test_connection_with_disabled_scripting_is_explained(self):
+        from mcp_sap_gui.models import SAPGUIError
+
+        disabled = self._connection([], disabled=True)
+        live = self._connection([self._session()])
+        controller = self._controller([disabled, live])
+
+        with pytest.raises(SAPGUIError, match="Scripting is disabled for connection 0"):
+            controller.connect_to_existing_session(0, 0)
+
+    def test_hint_skips_connections_with_disabled_scripting(self):
+        from mcp_sap_gui.models import SAPGUIError
+
+        disabled = self._connection([self._session(system="OLD")], disabled=True)
+        live = self._connection([self._session()])
+        controller = self._controller([self._connection([]), disabled, live])
+
+        with pytest.raises(SAPGUIError) as excinfo:
+            controller.connect_to_existing_session(0, 0)
+
+        message = str(excinfo.value)
+        assert "OLD" not in message
+        assert "connection 2 / session 0" in message
+
+    def test_attach_succeeds_on_a_session(self):
+        session = self._session()
+        controller = self._controller([self._connection([]), self._connection([session])])
+
+        result = controller.connect_to_existing_session(1, 0)
+
+        assert result["system_name"] == "DEV"
+        assert controller._session is session
+        assert controller._owns_session is False
+
+
+class TestNotFoundHint:
+    """Errors for toolbar or button elements that are not found explain the window cause."""
+
+    def _controller(self):
+        from mcp_sap_gui.sap_controller import SAPGUIController
+
+        controller = SAPGUIController()
+        controller._session = MagicMock(Busy=False)
+        controller._session.findById = MagicMock(
+            side_effect=Exception('Element not found: "wnd[0]/tbar[1]/btn[23]"')
+        )
+        return controller
+
+    def test_toolbar_button_not_found_carries_window_hint(self):
+        controller = self._controller()
+
+        result = controller.press_button("wnd[0]/tbar[1]/btn[23]")
+
+        assert result["error"]
+        assert "sap_window" in result["hint"]
+        assert "maximize" in result["hint"]
+
+    def test_field_not_found_has_no_window_hint(self):
+        controller = self._controller()
+        controller._session.findById = MagicMock(
+            side_effect=Exception('Element not found: "wnd[0]/usr/ctxtRS38M-PROGRAMM"')
+        )
+
+        result = controller.set_field("wnd[0]/usr/ctxtRS38M-PROGRAMM", "X")
+
+        assert result["error"]
+        assert "hint" not in result
+
+
+class TestDeletionGuard:
+    """Shift+F2 guard for the SE38 and SE11 initial screens."""
+
+    def _controller(self, transaction, object_name="ZFI_BRINGDOWN", field_id=None):
+        from mcp_sap_gui.sap_controller import SAPGUIController
+
+        controller = SAPGUIController()
+        controller._session = MagicMock(Busy=False)
+        controller._session.Info.Transaction = transaction
+        if field_id:
+            element = MagicMock()
+            element.Text = object_name
+            controller._session.findById = MagicMock(return_value=element)
+        return controller
+
+    def test_se38_initial_screen_names_the_program(self):
+        controller = self._controller("SE38", field_id="wnd[0]/usr/ctxtRS38M-PROGRAMM")
+
+        reason = controller.deletion_guard_reason()
+
+        assert "SE38" in reason
+        assert "'ZFI_BRINGDOWN'" in reason
+        assert "without a confirmation dialog" in reason
+
+    def test_se11_initial_screen_names_the_object(self):
+        controller = self._controller("se11", object_name="ZBRINGDOWN",
+                                      field_id="wnd[0]/usr/txtRSRD1-TBMA_VAL")
+
+        assert "SE11" in controller.deletion_guard_reason()
+        assert "'ZBRINGDOWN'" in controller.deletion_guard_reason()
+
+    def test_other_transactions_are_not_guarded(self):
+        controller = self._controller("SE80", field_id="wnd[0]/usr/ctxtRS38M-PROGRAMM")
+
+        assert controller.deletion_guard_reason() == ""
+
+    def test_unreadable_screen_is_not_guarded(self):
+        controller = self._controller("SE38")
+        controller._session.findById = MagicMock(side_effect=Exception("not found"))
+
+        assert controller.deletion_guard_reason() == ""
+
+    def test_busy_session_raises_instead_of_guessing(self):
+        from mcp_sap_gui.models import SAPGUIError
+
+        controller = self._controller("SE38")
+        controller._session.Busy = True
+
+        with pytest.raises(SAPGUIError):
+            controller.deletion_guard_reason()
+
+
+class _FakeUser32:
+    """Win32 user32 stand-in with a window state."""
+
+    def __init__(self, valid=True):
+        self.valid = valid
+        self.state = {"visible": True, "minimized": True, "maximized": False}
+        self.foreground = 0
+        self.commands = []
+
+    def IsWindow(self, handle):  # noqa: N802
+        return int(self.valid)
+
+    def IsWindowVisible(self, handle):  # noqa: N802
+        return int(self.state["visible"])
+
+    def IsIconic(self, handle):  # noqa: N802
+        return int(self.state["minimized"])
+
+    def IsZoomed(self, handle):  # noqa: N802
+        return int(self.state["maximized"])
+
+    def GetForegroundWindow(self):  # noqa: N802
+        return self.foreground
+
+    def ShowWindow(self, handle, command):  # noqa: N802
+        self.commands.append(command)
+        if command == 3:
+            self.state.update(minimized=False, maximized=True)
+        elif command == 6:
+            self.state.update(minimized=True, maximized=False)
+        elif command == 9:
+            self.state.update(minimized=False, maximized=False)
+        return 1
+
+    def SetForegroundWindow(self, handle):  # noqa: N802
+        self.foreground = handle
+        return 1
+
+
+class TestWindowState:
+    """WindowMixin: read and change the SAP GUI window."""
+
+    def _controller(self, handle=65552):
+        from mcp_sap_gui.sap_controller import SAPGUIController
+
+        controller = SAPGUIController()
+        controller._session = MagicMock(Busy=False)
+        controller._session.findById.return_value.Handle = handle
+        return controller
+
+    def test_window_handle_comes_from_the_main_window(self):
+        controller = self._controller(handle=4711)
+
+        assert controller._get_window_handle() == 4711
+
+    def test_missing_window_handle_is_reported(self):
+        from mcp_sap_gui.models import SAPGUIError
+
+        controller = self._controller(handle=4711)
+        controller._session.findById.return_value.Handle = None
+
+        with pytest.raises(SAPGUIError, match="window handle"):
+            controller._get_window_handle()
+
+    def test_maximize_reports_the_changed_flags(self):
+        controller = self._controller()
+        fake = _FakeUser32()
+        with patch("mcp_sap_gui.window._user32", return_value=fake):
+            state = controller.set_window_state("maximize")
+
+        assert fake.commands == [3]
+        assert state["maximized"] is True
+        assert state["minimized"] is False
+        assert state["changed"] == {"minimized": [True, False], "maximized": [False, True]}
+        assert state["action"] == "maximize"
+
+    def test_restore_and_activate(self):
+        controller = self._controller()
+        fake = _FakeUser32()
+        with patch("mcp_sap_gui.window._user32", return_value=fake):
+            state = controller.set_window_state("restore")
+            assert fake.commands == [9]
+            assert state["minimized"] is False and state["maximized"] is False
+
+            state = controller.set_window_state("activate")
+            assert state["foreground"] is True
+
+    def test_state_only_sends_no_window_command(self):
+        controller = self._controller()
+        fake = _FakeUser32()
+        with patch("mcp_sap_gui.window._user32", return_value=fake):
+            state = controller.set_window_state()
+
+        assert fake.commands == []
+        assert state["minimized"] is True
+        assert state["action"] == "state"
+
+    def test_invalid_handle_is_reported(self):
+        from mcp_sap_gui.models import SAPGUIError
+
+        controller = self._controller()
+        with patch("mcp_sap_gui.window._user32", return_value=_FakeUser32(valid=False)):
+            with pytest.raises(SAPGUIError, match="no longer valid"):
+                controller.set_window_state("maximize")
+
+    def test_unknown_action_is_rejected(self):
+        controller = self._controller()
+
+        with pytest.raises(ValueError, match="Unknown window action"):
+            controller.set_window_state("rotate")
+
+    def test_user32_argument_types_are_pointer_sized(self):
+        """Found live: ShowWindow takes the handle and a command, the others only the handle."""
+        import ctypes
+
+        if not hasattr(ctypes, "windll"):
+            pytest.skip("Windows only")
+        from mcp_sap_gui.window import _user32
+
+        user32 = _user32()
+        assert user32.ShowWindow.argtypes == [ctypes.c_void_p, ctypes.c_int]
+        for name in ("IsWindow", "IsIconic", "IsZoomed", "SetForegroundWindow"):
+            assert getattr(user32, name).argtypes == [ctypes.c_void_p]
+
+    def test_requires_a_session(self):
+        from mcp_sap_gui.models import SAPGUINotConnectedError
+        from mcp_sap_gui.sap_controller import SAPGUIController
+
+        with pytest.raises(SAPGUINotConnectedError):
+            SAPGUIController().set_window_state("maximize")
+
+
+class TestReadTablePagingFlags:
+    """truncated / next_start_row / unreadable flags of read_table."""
+
+    def _make_controller_with_session(self):
+        from mcp_sap_gui.sap_controller import SAPGUIController
+
+        controller = SAPGUIController()
+        controller._session = MagicMock(Busy=False)
+        return controller
+
+    def _make_alv_grid(self, columns, rows_data):
+        grid = MagicMock()
+        grid.ColumnCount = len(columns)
+        grid.ColumnOrder.side_effect = lambda i: columns[i]
+        grid.GetColumnTooltip.side_effect = lambda c: f"Tip_{c}"
+        grid.GetDisplayedColumnTitle.side_effect = lambda c: f"Title_{c}"
+        grid.RowCount = len(rows_data)
+        grid.GetCellValue.side_effect = lambda row, col: rows_data[row][columns.index(col)]
+        return grid
+
+    def test_alv_reports_truncation_and_next_start_row(self):
+        controller = self._make_controller_with_session()
+        controller._session.findById.return_value = self._make_alv_grid(
+            ["COL_A"], [[f"v{r}"] for r in range(100)]
+        )
+
+        result = controller.read_table("wnd[0]/usr/grid", max_rows=30)
+
+        assert result["rows_returned"] == 30
+        assert result["truncated"] is True
+        assert result["next_start_row"] == 30
+        assert result["unreadable_cells"] == 0
+        assert result["unreadable_rows"] == []
+        assert "warnings" not in result
+
+    def test_alv_last_page_is_not_truncated(self):
+        controller = self._make_controller_with_session()
+        controller._session.findById.return_value = self._make_alv_grid(
+            ["COL_A"], [[f"v{r}"] for r in range(100)]
+        )
+
+        result = controller.read_table("wnd[0]/usr/grid", start_row=90, max_rows=30)
+
+        assert result["rows_returned"] == 10
+        assert result["data"][0]["_absolute_row_index"] == 90
+        assert result["truncated"] is False
+        assert result["next_start_row"] is None
+
+    def test_alv_start_row_scrolls_the_grid(self):
+        controller = self._make_controller_with_session()
+        grid = self._make_alv_grid(["COL_A"], [[f"v{r}"] for r in range(100)])
+        grid.FirstVisibleRow = 0
+        grid.VisibleRowCount = 30
+        controller._session.findById.return_value = grid
+
+        result = controller.read_table("wnd[0]/usr/grid", start_row=60, max_rows=10)
+
+        assert grid.FirstVisibleRow == 60
+        assert result["data"][0]["COL_A"] == "v60"
+        assert result["start_row"] == 60
+        assert result["truncated"] is True
+        assert result["next_start_row"] == 70
+
+    def test_alv_start_row_on_screen_does_not_scroll(self):
+        controller = self._make_controller_with_session()
+        grid = self._make_alv_grid(["COL_A"], [[f"v{r}"] for r in range(100)])
+        grid.FirstVisibleRow = 0
+        grid.VisibleRowCount = 30
+        controller._session.findById.return_value = grid
+
+        controller.read_table("wnd[0]/usr/grid", start_row=5, max_rows=3)
+
+        assert grid.FirstVisibleRow == 0
+
+    def test_alv_flags_rows_the_grid_refuses_to_read(self):
+        controller = self._make_controller_with_session()
+        grid = self._make_alv_grid(["A", "B"], [[1, 2], [3, 4], [5, 6]])
+        grid.GetCellValue.side_effect = Exception("refused")
+        controller._session.findById.return_value = grid
+
+        result = controller.read_table("wnd[0]/usr/grid")
+
+        assert result["rows_returned"] == 3
+        assert result["data"][0] == {"A": None, "B": None, "_absolute_row_index": 0}
+        assert result["unreadable_cells"] == 6
+        assert result["unreadable_rows"] == [0, 1, 2]
+        assert "refused every cell read" in result["warnings"][0]
+        assert result["truncated"] is False
+
+    def test_alv_columns_only_is_not_truncated(self):
+        controller = self._make_controller_with_session()
+        controller._session.findById.return_value = self._make_alv_grid(["A"], [[1], [2]])
+
+        result = controller.read_table("wnd[0]/usr/grid", columns_only=True)
+
+        assert result["truncated"] is False
+        assert result["next_start_row"] is None
+
+    def _make_table_control(self, columns, total_rows, visible_rows):
+        table = MagicMock()
+        table.Type = "GuiTableControl"
+        table.RowCount = total_rows
+        table.VisibleRowCount = visible_rows
+        cols = MagicMock()
+        cols.Count = len(columns)
+        col_mocks = []
+        for name in columns:
+            col = MagicMock()
+            col.Title = name
+            col.Tooltip = ""
+            col_mocks.append(col)
+        cols.side_effect = lambda i: col_mocks[i]
+        table.Columns = cols
+        scrollbar = MagicMock()
+        scrollbar.Minimum = 0
+        scrollbar.Maximum = max(0, total_rows - visible_rows)
+        scrollbar.Position = 0
+        table.VerticalScrollbar = scrollbar
+
+        def get_cell(row_idx, col_idx):
+            cell = MagicMock()
+            cell.Name = columns[col_idx]
+            cell.Type = "GuiTextField"
+            cell.Text = f"r{row_idx + scrollbar.Position}c{col_idx}"
+            return cell
+
+        table.GetCell = MagicMock(side_effect=get_cell)
+        return table
+
+    def test_table_control_reports_truncation(self):
+        controller = self._make_controller_with_session()
+        controller._session.findById.return_value = self._make_table_control(
+            ["A"], total_rows=100, visible_rows=30
+        )
+
+        result = controller.read_table("wnd[0]/usr/tblTEST")
+
+        assert result["rows_returned"] == 30
+        assert result["truncated"] is True
+        assert result["next_start_row"] == 30
+
+    def test_table_control_last_page_is_not_truncated(self):
+        controller = self._make_controller_with_session()
+        table = self._make_table_control(["A"], total_rows=100, visible_rows=30)
+        table.VerticalScrollbar.Position = 70
+        table.GetCell.side_effect = (
+            lambda row_idx, col_idx: MagicMock(Name="A", Type="GuiTextField",
+                                               Text=f"r{70 + row_idx}c{col_idx}")
+            if 70 + row_idx < 100 else MagicMock(Name="A", Type="GuiTextField", Text="")
+        )
+        controller._session.findById.return_value = table
+
+        result = controller.read_table("wnd[0]/usr/tblTEST", start_row=70)
+
+        assert result["rows_returned"] == 30
+        assert result["truncated"] is False
+        assert result["next_start_row"] is None
 

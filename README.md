@@ -4,7 +4,7 @@ An [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server that 
 
 It is client-agnostic: if your MCP client can launch a local `stdio` server, it can use this project. Examples in this README use Claude because the setup is easy to demonstrate, but the same server can be used from Codex, GitHub Copilot, Gemini CLI, and similar MCP-capable tools.
 
-Current release: `0.2.0` for local Windows use over MCP `stdio`.
+Current release: `0.3.0` for local Windows use over MCP `stdio`.
 
 Fork of [kts982/mcp-sap-gui](https://github.com/kts982/mcp-sap-gui) (MIT).
 
@@ -336,12 +336,12 @@ These prevent common agent mistakes like guessing element IDs, ignoring popups, 
 
 ## Available Tools
 
-The server currently exposes **57 MCP tools**.
+The server currently exposes **59 MCP tools**.
 
 | Category | Count | What it covers |
 |---|---:|---|
 | Connection & Policy | 6 | Connect to SAP, attach to open sessions, inspect sessions, disconnect, set policy profile |
-| Navigation | 3 | Execute transactions, send keys, inspect current screen |
+| Navigation | 5 | Execute transactions, send keys, inspect the current screen, wait for SAP, place the window |
 | Fields & UI | 13 | Read/write fields, buttons, tabs, comboboxes, textedit, focus |
 | Tables & Grids | 17 | ALV grids, TableControls, row selection, column info, cell ops |
 | Popup / Toolbar / Shell | 4 | Popup inspection and handling, toolbar discovery, shell content |
@@ -355,6 +355,8 @@ The most important patterns:
 - `sap_read_table` to start with any SAP table/grid
 - `sap_get_popup_window` when `active_window` reports a popup; it now classifies the dialog and suggests a safe next step
 - `sap_handle_popup(action="auto")` when you want the server to dismiss only clearly safe informational popups and otherwise leave the dialog untouched
+- `sap_wait_for` after a key, button or transaction instead of a fixed sleep: pass the `screen` object read before the action as `previous_screen`, and it returns when SAP is no longer busy and the screen, the status-bar message or the popup state changed
+- `sap_window(action="maximize")` before toolbar, grid or editor work in a minimized or small SAP window
 - `sap_get_workflow_guide` when you want the proven sequence for a known workflow
 - `sap_get_transaction_guide` when you want a generic guide for a supported transaction such as `/SCWM/MON`, `SCWM/MON`, or `warehouse monitor`
 - `sap_read_tree` plus search/expand helpers for SPRO-style navigation
@@ -517,14 +519,14 @@ STMS import queues) through this server on an SAP CAL sandbox - with the workaro
 | Area | Limitation in this release | Workaround today |
 |---|---|---|
 | Logon | `sap_connect` returns before the logon has completed; one credential set per server (`.env`) | Log on in SAP GUI, then attach with `sap_connect_existing` |
-| Attach | Selection by numeric index only; a connection without sessions still counts; no hint when scripting is disabled on that connection | Open a new connection after enabling `sapgui/user_scripting`, then attach by index |
+| Attach | Selection by numeric index only. The error now names the cause: a connection without a session lists the sessions that can be attached, a connection with scripting disabled says so | Attach to one of the sessions the error lists; after enabling `sapgui/user_scripting` open a new connection, the parameter applies to connections opened afterwards |
 | Native dialogs | Windows file dialogs and SAP GUI Security prompts are outside the scripting API - a call hangs or fails with a generic COM error | Avoid `GUI_DOWNLOAD` and editor uploads, or answer the dialog at the console |
 | ABAP editor | No tool loads a source file into SE38; `sap_set_textedit` does not work on the editor control | Upload by hand, or script the menu with a native-dialog helper |
-| Minimized window | Toolbar buttons collapse into an overflow the scripting engine cannot reach; tooltips read empty | Maximize the SAP window first |
-| Large reads | `sap_read_table` / `sap_read_textedit` return everything in the tool result; some grids answer only for their visible rows and unreadable cells come back as `null` | Narrow the selection and read page by page |
-| Open popups | Field writes and Save behind an open dialog are swallowed without an error | Check `active_window` or `sap_get_popup_window` before every write |
-| Destructive keys | `Shift+F2` on the SE38 / SE11 initial screen deletes the object (not guarded like Save) | Never send `Shift+F2` there; cancel the dialog with `F12` |
-| Long steps | No wait primitive: a read right after a key can hit "session is busy" or the previous screen | Poll `sap_get_session_info` until the screen changes |
+| Minimized window | Toolbar buttons collapse into an overflow the scripting engine cannot reach; tooltips read empty. The error carries a `hint` when this is the cause | `sap_window(action="maximize")`, then retry |
+| Large reads | `sap_read_table` / `sap_read_textedit` return everything in the tool result; some grids answer only for their visible rows, those cells come back as `null` and are counted in `unreadable_cells` | Narrow the selection and page with `start_row`; `truncated` and `next_start_row` say whether more rows exist |
+| Open popups | SAP swallows writes behind an open dialog; such calls now return `status: blocked_by_popup` with the popup content instead | Answer the popup with `sap_handle_popup`, then retry the call |
+| Destructive keys | `Shift+F2` on the SE38 / SE11 initial screen deletes the object without a confirmation dialog; the server refuses the key there with an explanation | Send it with `confirm=true` only when the deletion is intended |
+| Long steps | `sap_send_key` returns at once; a read right after a key can hit "session is busy" or the previous screen | `sap_wait_for(screen_change=true, status_change=true)` after the action |
 | Multi-step flows | One call is one action; a long flow costs one round trip per step | Batch fields with `sap_set_batch_fields`; script long flows |
 
 Full list with evidence and proposed fixes: **[docs/KNOWN-LIMITATIONS.md](docs/KNOWN-LIMITATIONS.md)**.
@@ -538,10 +540,12 @@ Full list with evidence and proposed fixes: **[docs/KNOWN-LIMITATIONS.md](docs/K
 ### "Scripting disabled" error
 - Enable scripting server-side: `RZ11` → `sapgui/user_scripting` = `TRUE`
 - Requires SAP Basis administrator
+- The parameter applies to connections opened after it was set: open a new connection in SAP Logon, then attach to it. The attach error lists the sessions that can be used
 
 ### "Element not found"
 - Use `sap_get_screen_elements()` to discover available field IDs
 - Field IDs vary between SAP systems due to customization
+- When the error carries a `hint` about the window, call `sap_window(action="maximize")` and retry: toolbar buttons of a minimized or small window collapse into an overflow the scripting engine cannot reach
 
 ### COM errors on startup
 - Ensure dependencies are installed: `uv sync`

@@ -24,7 +24,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
-from typing import List, Literal, Optional
+from typing import Any, List, Literal, Optional
 
 from dotenv import load_dotenv
 from fastmcp import Context, FastMCP
@@ -33,6 +33,7 @@ from fastmcp.utilities.types import Image
 from mcp.shared.exceptions import McpError
 
 from .audit import AuditMiddleware
+from .models import SAPGUIError
 from .prompts import (
     WORKFLOW_TARGET_PARAMETERS,
     WorkflowName,
@@ -203,8 +204,24 @@ SAP GUI automation server. Controls SAP GUI for Windows via COM scripting.
 ## Getting Started
 
 1. If SAP is already open and logged in, use `sap_connect_existing` (most common).
+   Its errors name the cause: a connection without a session lists the sessions
+   that can be attached, a connection with scripting disabled says so.
 2. If SAP is not open, use `sap_connect` with the system name from SAP Logon Pad.
 3. After connecting, use `sap_get_session_info` to see the current transaction/screen.
+4. `sap_window(action="maximize")` before toolbar, grid or editor work: when the SAP
+   window is minimized or small, toolbar buttons collapse into an overflow that the
+   scripting API cannot reach. Errors carrying a `hint` say when this is the cause.
+
+## Waiting for SAP
+
+Use `sap_wait_for` right after a key, button, menu or transaction instead of a fixed
+sleep. It returns as soon as SAP is no longer busy, and when asked also once the
+screen changed (`screen_change=true`), the status-bar message changed
+(`status_change=true`) or a popup appeared or closed (`popup=true`, `no_popup=true`).
+Keys and transactions return a `screen` object: pass it, or the result of a
+`sap_get_screen_info` call made before the action, as `previous_screen` so that
+the change is measured from before the action. `timed_out` is True when a
+requested condition did not hold in time.
 
 ## Screen Discovery (use this workflow on every new screen)
 
@@ -219,10 +236,21 @@ with the tools above. SAP field IDs vary across systems and customizations.
 
 ## Popup Handling
 
-Every action tool returns `screen.active_window`. If it is `wnd[1]` or higher, \
-a popup appeared. Call `sap_get_popup_window` to read popup text and buttons. \
-Always check for popups after actions that may trigger them (button presses, \
-Enter key, transaction execution, double-clicks).
+`sap_send_key`, `sap_execute_transaction` and the table actions return \
+`screen.active_window`. If it is `wnd[1]` or higher, a popup appeared. Call \
+`sap_get_popup_window` to read popup text and buttons. Always check for popups after \
+actions that may trigger them (button presses, Enter key, transaction execution, \
+double-clicks).
+
+SAP drops field, button and menu writes that are sent behind an open popup \
+without an error. Such calls therefore return `status: blocked_by_popup` with \
+the popup content; answer the popup with `sap_handle_popup` and retry. Writes \
+that address the popup itself pass.
+
+`sap_handle_popup(action="cancel")` presses the popup's cancel button, or tries \
+F12, F3, Shift+F3 one after another when there is none. It only sends the next \
+key while the popup is still open and reports `keys_tried`; `action: error` \
+means the popup is still there.
 
 ## Tables: ALV Grid vs TableControl
 
@@ -232,7 +260,9 @@ Use `sap_get_alv_toolbar` for toolbar actions.
 - **GuiTableControl**: Standard for customizing (SPRO, SM30). Visible rows only.
 
 **Pagination**: Use `start_row` parameter to paginate through large tables. \
-Check `total_rows` in the response to know when you've read everything.
+`truncated` and `next_start_row` in the response say whether more rows exist. \
+Some grids refuse to read rows that are not on screen: those cells come back \
+null and are counted in `unreadable_cells` / `unreadable_rows`.
 
 **Schema first**: Use `columns_only=true` to see column names before reading data. \
 Then use `columns="COL_A,COL_B"` to fetch only what you need.
@@ -265,11 +295,17 @@ opens documentation, not the activity.
 - **F8 / Execute**: Run report / execute selection
 - **F11 / Save**: Save (Ctrl+S equivalent)
 - **F12 / Cancel**: Cancel / close dialog
+- **Shift+F2**: Deletes the entered object on the SE38 and SE11 initial screens \
+without asking. The server refuses the key there with an explanation; send it \
+with `confirm=true` only when the deletion is intended.
 
 ## Common Mistakes to Avoid
 
 - **Guessing IDs**: Always use `sap_get_screen_elements` or `sap_get_toolbar_buttons` first.
-- **Ignoring popups**: Check `active_window` in every action response.
+- **Ignoring popups**: Check `active_window` after keys and transactions; a write that \
+answers `blocked_by_popup` has not reached SAP.
+- **Sleeping instead of waiting**: Call `sap_wait_for` after an action.
+- **Working in a minimized window**: Maximize with `sap_window` first.
 - **F5 in table maintenance**: F5 means "New Entries", not refresh.
 - **double_click_tree_node in SPRO**: Opens docs, not activities. Use `click_tree_link`.
 - **Scrolling TableControls manually**: Use `start_row` in `sap_read_table` or \
@@ -488,6 +524,105 @@ def _check_write():
         raise ValueError("Write operations disabled in read-only mode")
 
 
+# Any secondary window (wnd[1], wnd[2], ...) is a popup
+_POPUP_WINDOW_RE = re.compile(r"wnd\[(?!0\])\d+\]")
+
+
+def _popup_summary(popup: Any) -> dict:
+    """Reduce a get_popup_window result to the fields needed to answer it."""
+    if not isinstance(popup, dict) or popup.get("popup_exists") is not True:
+        return {"popup_exists": False}
+    texts = [str(t) for t in (popup.get("texts") or []) if isinstance(t, str)]
+    return {
+        "popup_exists": True,
+        "window_id": str(popup.get("window_id") or "wnd[1]"),
+        "title": str(popup.get("title") or ""),
+        "classification": popup.get("classification"),
+        "recommended_action": popup.get("recommended_action"),
+        "texts": texts[:5],
+        "buttons": popup.get("buttons") or [],
+    }
+
+
+def _blocked_by_popup(c: Any, target_id: str = "") -> dict | None:
+    """Return a result when an open popup would swallow a write to the main window.
+
+    SAP drops field writes, button presses and menu selections that are sent
+    behind a modal popup, without an error. A write that addresses the popup
+    itself is the way to answer it and is allowed through.
+    """
+    try:
+        popup = _popup_summary(c.get_popup_window())
+    except Exception:
+        return None  # popup state unknown - leave the outcome to the write itself
+    if not popup["popup_exists"]:
+        return None
+    target = str(target_id or "")
+    if target and (target.startswith(popup["window_id"]) or _POPUP_WINDOW_RE.search(target)):
+        return None
+    return {
+        "status": "blocked_by_popup",
+        "error": (
+            f"blocked_by_popup: a popup is open ('{popup['title'] or 'untitled'}') and "
+            "would swallow this action without an error. Answer it with "
+            "sap_handle_popup, then retry."
+        ),
+        "popup": popup,
+    }
+
+
+def _screen_key(screen: Any) -> tuple:
+    """Identify a screen by the values that change when SAP navigates."""
+    if not isinstance(screen, dict):
+        return ()
+    return (
+        screen.get("transaction"),
+        screen.get("program"),
+        screen.get("screen_number"),
+        screen.get("active_window"),
+        screen.get("title"),
+    )
+
+
+def _is_busy_text(value: Any) -> bool:
+    """True when a message says that SAP is still processing."""
+    return "busy" in str(value or "").lower()
+
+
+def _snapshot(c: Any) -> dict:
+    """One read of the state that sap_wait_for polls."""
+    return {"screen": c.get_screen_info(), "popup": _popup_summary(c.get_popup_window())}
+
+
+def _snapshot_unreadable(snapshot: Any) -> bool:
+    """True when the screen read failed (the controller answers with an error dict)."""
+    screen = snapshot.get("screen") if isinstance(snapshot, dict) else None
+    return not isinstance(screen, dict) or screen.get("error") is True
+
+
+async def _wait_snapshot(c: Any, deadline: float, poll_interval: float) -> dict | None:
+    """Read the state as soon as SAP is no longer busy.
+
+    Returns None when SAP is still busy, or its state cannot be read, at the
+    deadline. Raises errors that are not busy states.
+    """
+    while True:
+        snapshot = None
+        try:
+            snapshot = await _com(lambda: _snapshot(c))
+        except SAPGUIError as exc:
+            if not _is_busy_text(exc):
+                raise
+        if snapshot is not None and not (
+            _snapshot_unreadable(snapshot)
+            and _is_busy_text(snapshot["screen"].get("message"))
+        ):
+            return snapshot
+        if time.monotonic() >= deadline:
+            return None
+        await asyncio.sleep(poll_interval)
+
+
 def _is_transaction_allowed(tcode: str) -> tuple[bool, str]:
     """Return allow/deny decision plus the canonical transaction code."""
     canonical = _normalize_transaction_code(tcode)
@@ -593,6 +728,9 @@ def _parse_key(key: str) -> int:
 # Keys that trigger a save confirmation via elicitation
 _SAVE_KEYS = {"F11", "Save"}
 
+# Keys that can delete an object without a confirmation dialog (see sap_send_key)
+_DELETE_KEYS = {"Shift+F2"}
+
 
 async def _confirm_save(ctx: Context, key: str) -> dict | None:
     """Request user confirmation before sending a save key.
@@ -672,7 +810,12 @@ async def sap_connect_existing(
     """Connect to an already open SAP session. Use this when SAP is already logged in.
 
     This is the most common starting point. connection_index=0 and session_index=0
-    connect to the first open session. Use sap_list_connections to see all sessions."""
+    connect to the first open session. Use sap_list_connections to see all sessions.
+
+    A connection without a session (a Logon entry that is not logged on) still
+    counts in the numbering; the error names the sessions that can be attached.
+    A connection opened before sapgui/user_scripting was enabled stays
+    unscriptable until it is opened again; the error says so."""
     c = _ctrl(ctx)
     return _to_dict(await _com(
         lambda: c.connect_to_existing_session(connection_index, session_index)
@@ -725,6 +868,7 @@ async def sap_send_key(
         "Ctrl+F", "Ctrl+G", "Ctrl+P",
     ],
     ctx: Context,
+    confirm: bool = False,
 ) -> dict:
     """Send a keyboard key.
 
@@ -732,7 +876,12 @@ async def sap_send_key(
     F5 (Refresh), F8 (Execute), F11 (Save), F12 (Cancel).
     Also supports Shift+F1..F9 and Ctrl+F, Ctrl+G, Ctrl+P.
 
-    F11 / Save requires user confirmation via elicitation before proceeding."""
+    F11 / Save requires user confirmation via elicitation before proceeding.
+
+    Shift+F2 deletes the entered object without a confirmation dialog on the
+    SE38 and SE11 initial screens. There the call is refused with an
+    explanation; send it again with confirm=true when the deletion is
+    intended."""
     _check_write()
     vkey = _parse_key(key)
     if key in _SAVE_KEYS:
@@ -740,7 +889,134 @@ async def sap_send_key(
         if cancellation is not None:
             return cancellation
     c = _ctrl(ctx)
+    if key in _DELETE_KEYS and not confirm:
+        try:
+            reason = await _com(c.deletion_guard_reason)
+        except SAPGUIError as exc:
+            reason = f"The current screen could not be verified ({exc})"
+        if isinstance(reason, str) and reason:
+            raise ValueError(
+                f"{reason}. Send the key again with confirm=true if the deletion is intended."
+            )
     return await _com(lambda: c.send_vkey(vkey))
+
+
+@mcp.tool(annotations=_READ_ONLY, tags=_TAGS_READ)
+async def sap_wait_for(
+    ctx: Context,
+    busy_timeout: float = 60.0,
+    timeout: float = 30.0,
+    screen_change: bool = False,
+    status_change: bool = False,
+    popup: bool = False,
+    no_popup: bool = False,
+    previous_screen: dict | None = None,
+    poll_interval: float = 0.5,
+) -> dict:
+    """Wait until SAP has finished the previous action and optional conditions hold.
+
+    Call it right after a key, button, menu or transaction instead of a fixed
+    sleep. It returns as soon as SAP is no longer busy and, when asked, the
+    screen changed, the status-bar message changed, or a popup appeared or
+    closed. 'timed_out' is True when a requested condition did not hold in
+    time; the current screen and popup state are always returned.
+
+    Without conditions it only waits for SAP to stop processing.
+
+    'screen_change' and 'status_change' compare with the first read of this
+    call unless 'previous_screen' is given. SAP may have finished before this
+    call starts, and then the first read already shows the new screen: pass the
+    screen read before the action (the 'screen' object that sap_send_key and
+    sap_execute_transaction return, or the result of sap_get_screen_info) to
+    compare with the state before the action.
+
+    Args:
+        busy_timeout: seconds to wait for SAP to stop processing (raises after).
+        timeout: seconds to wait for the conditions once SAP is not busy.
+        screen_change: wait until transaction, program, screen number, active
+            window or title differ from the reference screen.
+        status_change: wait until the status-bar message differs from the
+            reference screen.
+        popup: wait until a popup is open.
+        no_popup: wait until no popup is open.
+        previous_screen: the screen read before the action; used as the
+            reference for screen_change and status_change.
+        poll_interval: seconds between reads.
+
+    Returns:
+        waited_ms, timed_out, timed_out_reason (condition_not_met or
+        sap_still_busy), conditions (the requested ones and whether each held),
+        screen and popup (the current state).
+    """
+    c = _ctrl(ctx)
+    started = time.monotonic()
+    poll_interval = max(0.05, poll_interval)
+    busy_timeout = max(0.0, busy_timeout)
+    first = await _wait_snapshot(c, started + busy_timeout, poll_interval)
+    if first is None:
+        raise SAPGUIError(
+            f"SAP session is still busy after {busy_timeout:g} s. "
+            "Wait and call sap_wait_for again, or read the screen later."
+        )
+    deadline = time.monotonic() + max(0.0, timeout)
+    reference = previous_screen if isinstance(previous_screen, dict) else first["screen"]
+    current = first
+    timed_out_reason = None
+    while True:
+        conditions = {
+            "screen_change": _screen_key(current["screen"]) != _screen_key(reference),
+            "status_change": current["screen"].get("message") != reference.get("message"),
+            "popup": current["popup"]["popup_exists"] is True,
+            "no_popup": current["popup"]["popup_exists"] is False,
+        }
+        requested = {
+            name: conditions[name]
+            for name, wanted in (
+                ("screen_change", screen_change),
+                ("status_change", status_change),
+                ("popup", popup),
+                ("no_popup", no_popup),
+            )
+            if wanted
+        }
+        if all(requested.values()) or time.monotonic() >= deadline:
+            if requested and not all(requested.values()):
+                timed_out_reason = "condition_not_met"
+            break
+        await asyncio.sleep(poll_interval)
+        snapshot = await _wait_snapshot(c, deadline, poll_interval)
+        if snapshot is None:
+            # SAP got busy again or cannot be read; keep the last good state
+            timed_out_reason = "sap_still_busy"
+            break
+        current = snapshot
+    return {
+        "waited_ms": round((time.monotonic() - started) * 1000),
+        "timed_out": timed_out_reason is not None,
+        "timed_out_reason": timed_out_reason,
+        "conditions": requested,
+        "screen": current["screen"],
+        "popup": current["popup"],
+    }
+
+
+@mcp.tool(annotations=_READ_ONLY, tags=_TAGS_READ)
+async def sap_window(
+    ctx: Context,
+    action: Literal["state", "maximize", "restore", "minimize", "activate"] = "state",
+) -> dict:
+    """Read or change the SAP GUI window of the attached session.
+
+    Only the window is affected, never SAP data. Maximize it before toolbar,
+    grid or editor work: when the SAP window is minimized or small, toolbar
+    buttons collapse into an overflow that the scripting API cannot reach.
+
+    Returns the window state (visible, minimized, maximized, foreground) and
+    the flags the action changed. 'activate' brings the window to the front;
+    Windows may refuse it while another window is in the foreground, which is
+    reported as foreground=false."""
+    c = _ctrl(ctx)
+    return await _com(lambda: c.set_window_state(action))
 
 
 @mcp.tool(annotations=_READ_ONLY, tags=_TAGS_READ)
@@ -752,9 +1028,10 @@ async def sap_get_screen_info(ctx: Context) -> dict:
     window is in focus (e.g. ``wnd[0]`` for the main screen, ``wnd[1]``
     for a popup).  The ``title`` comes from the active window.
 
-    Every action tool (press_button, send_key, select_menu, etc.) returns
-    this same screen info, so you always know when a popup appears.
-    Use sap_get_popup_window for full popup content (texts, buttons)."""
+    ``sap_send_key``, ``sap_execute_transaction`` and the table actions return
+    this same screen info, so you know when a popup appears; after the other
+    tools call this one. Use sap_get_popup_window for full popup content (texts,
+    buttons)."""
     c = _ctrl(ctx)
     return await _com(c.get_screen_info)
 
@@ -778,11 +1055,15 @@ async def sap_set_field(field_id: str, value: str, ctx: Context) -> dict:
     """Set a value in a field on the current SAP screen.
 
     For setting multiple fields at once, use sap_set_batch_fields instead.
-    After setting a field, you may need to press Enter to trigger validation."""
+    After setting a field, you may need to press Enter to trigger validation.
+
+    SAP drops writes sent behind an open popup without an error, so the call
+    returns status 'blocked_by_popup' with the popup content instead; answer it
+    with sap_handle_popup and retry. Writes that address the popup itself pass."""
     _check_write()
     _check_okcode_bypass(field_id, value)
     c = _ctrl(ctx)
-    return await _com(lambda: c.set_field(field_id, value))
+    return await _com(lambda: _blocked_by_popup(c, field_id) or c.set_field(field_id, value))
 
 
 @mcp.tool(annotations=_WRITE, tags=_TAGS_WRITE)
@@ -791,10 +1072,12 @@ async def sap_press_button(button_id: str, ctx: Context) -> dict:
 
     Returns screen info after the press so you can detect navigation or popups.
     Use sap_get_toolbar_buttons to discover toolbar button IDs.
-    Use sap_get_screen_elements to find on-screen button IDs."""
+    Use sap_get_screen_elements to find on-screen button IDs.
+    A button behind an open popup is not pressed: the call returns
+    status 'blocked_by_popup' with the popup content."""
     _check_write()
     c = _ctrl(ctx)
-    return await _com(lambda: c.press_button(button_id))
+    return await _com(lambda: _blocked_by_popup(c, button_id) or c.press_button(button_id))
 
 
 @mcp.tool(annotations=_WRITE, tags=_TAGS_WRITE)
@@ -803,10 +1086,12 @@ async def sap_select_menu(menu_id: str, ctx: Context) -> dict:
 
     Example: 'wnd[0]/mbar/menu[1]/menu[0]'.
     Use sap_get_screen_elements on 'wnd[0]/mbar' to discover menu structure.
-    Returns screen info after selection so you can detect navigation."""
+    Returns screen info after selection so you can detect navigation.
+    A menu behind an open popup is not selected: the call returns
+    status 'blocked_by_popup' with the popup content."""
     _check_write()
     c = _ctrl(ctx)
-    return await _com(lambda: c.select_menu(menu_id))
+    return await _com(lambda: _blocked_by_popup(c, menu_id) or c.select_menu(menu_id))
 
 
 @mcp.tool(annotations=_WRITE, tags=_TAGS_WRITE)
@@ -817,7 +1102,9 @@ async def sap_select_checkbox(checkbox_id: str, ctx: Context, selected: bool = T
     type_filter='GuiCheckBox' to find checkbox IDs."""
     _check_write()
     c = _ctrl(ctx)
-    return await _com(lambda: c.select_checkbox(checkbox_id, selected))
+    return await _com(
+        lambda: _blocked_by_popup(c, checkbox_id) or c.select_checkbox(checkbox_id, selected)
+    )
 
 
 @mcp.tool(annotations=_WRITE, tags=_TAGS_WRITE)
@@ -828,7 +1115,9 @@ async def sap_select_radio_button(radio_id: str, ctx: Context) -> dict:
     to find radio button IDs on the current screen."""
     _check_write()
     c = _ctrl(ctx)
-    return await _com(lambda: c.select_radio_button(radio_id))
+    return await _com(
+        lambda: _blocked_by_popup(c, radio_id) or c.select_radio_button(radio_id)
+    )
 
 
 @mcp.tool(annotations=_WRITE, tags=_TAGS_WRITE)
@@ -839,7 +1128,10 @@ async def sap_select_combobox_entry(combobox_id: str, key_or_value: str, ctx: Co
     Use sap_get_combobox_entries first to see all valid options."""
     _check_write()
     c = _ctrl(ctx)
-    return await _com(lambda: c.select_combobox_entry(combobox_id, key_or_value))
+    return await _com(
+        lambda: _blocked_by_popup(c, combobox_id)
+        or c.select_combobox_entry(combobox_id, key_or_value)
+    )
 
 
 @mcp.tool(annotations=_WRITE, tags=_TAGS_WRITE)
@@ -850,7 +1142,7 @@ async def sap_select_tab(tab_id: str, ctx: Context) -> dict:
     Tab IDs typically look like 'wnd[0]/usr/tabsTABSTRIP/tabpTAB01'."""
     _check_write()
     c = _ctrl(ctx)
-    return await _com(lambda: c.select_tab(tab_id))
+    return await _com(lambda: _blocked_by_popup(c, tab_id) or c.select_tab(tab_id))
 
 
 @mcp.tool(annotations=_READ_ONLY, tags=_TAGS_READ)
@@ -879,15 +1171,16 @@ async def sap_set_batch_fields(
             feedback. Skipped when no fields were actually set.
         skip_readonly: Silently skip fields whose element reports
             Changeable == False instead of counting them as failures.
-    """
+
+    Returns status 'blocked_by_popup' with the popup content when a popup is
+    open, because SAP would drop the writes without an error."""
     _check_write()
     for fid, val in fields.items():
         _check_okcode_bypass(fid, str(val))
     c = _ctrl(ctx)
     return await _com(
-        lambda: c.set_batch_fields(
-            fields, skip_readonly=skip_readonly, validate=validate,
-        )
+        lambda: _blocked_by_popup(c)
+        or c.set_batch_fields(fields, skip_readonly=skip_readonly, validate=validate)
     )
 
 
@@ -903,10 +1196,15 @@ async def sap_read_textedit(textedit_id: str, ctx: Context, max_lines: int = 0) 
 
 @mcp.tool(annotations=_WRITE, tags=_TAGS_WRITE)
 async def sap_set_textedit(textedit_id: str, text: str, ctx: Context) -> dict:
-    """Set the content of a multiline text editor (GuiTextedit)."""
+    """Set the content of a multiline text editor (GuiTextedit).
+
+    Returns status 'blocked_by_popup' with the popup content when a popup is
+    open, because SAP would drop the write without an error."""
     _check_write()
     c = _ctrl(ctx)
-    return await _com(lambda: c.set_textedit(textedit_id, text))
+    return await _com(
+        lambda: _blocked_by_popup(c, textedit_id) or c.set_textedit(textedit_id, text)
+    )
 
 
 @mcp.tool(annotations=_WRITE, tags=_TAGS_WRITE)

@@ -146,11 +146,15 @@ class TablesMixin:
             columns_only: If True, return only column metadata with empty
                 data (schema discovery mode — very small response).
             start_row: Row index to start reading from (default 0).
-                For ALV: skips first N rows. For TableControl: scrolls to
-                that position before reading.
+                For ALV: scrolls the grid so the row is on screen (when the
+                grid supports it) and skips the rows before it. For
+                TableControl: scrolls to that position before reading.
 
         Returns:
-            Dict with table data and metadata
+            Dict with table data and metadata. 'truncated' and
+            'next_start_row' say whether more rows exist; 'unreadable_cells'
+            and 'unreadable_rows' count cells and rows the grid refused to
+            read (they are null in 'data').
         """
         self._require_session()
 
@@ -207,22 +211,34 @@ class TablesMixin:
 
         data = []
         start_row = max(0, start_row)
+        total_rows = grid.RowCount
+        unreadable_cells = 0
+        unreadable_rows: List[int] = []
+        end_row = start_row
         if not columns_only:
-            end_row = min(start_row + max_rows, grid.RowCount)
+            if start_row:
+                self._scroll_grid_to(grid, start_row)
+            end_row = min(start_row + max_rows, total_rows)
             for row in range(start_row, end_row):
                 row_data = {}
+                failed_cells = 0
                 for col in columns:
                     try:
                         row_data[col] = grid.GetCellValue(row, col)
                     except Exception:
+                        # None also stands for an empty cell, so count the refusals
                         row_data[col] = None
+                        failed_cells += 1
+                unreadable_cells += failed_cells
+                if columns and failed_cells == len(columns):
+                    unreadable_rows.append(row)
                 row_data["_absolute_row_index"] = row
                 data.append(row_data)
 
         result = {
             "table_id": table_id,
             "table_type": "GuiGridView",
-            "total_rows": grid.RowCount,
+            "total_rows": total_rows,
             "start_row": start_row,
             "rows_returned": len(data),
             "columns": columns,
@@ -231,7 +247,60 @@ class TablesMixin:
         }
         if columns_only:
             result["columns_only"] = True
+        self._add_paging_info(
+            result, end_row=end_row, unreadable_cells=unreadable_cells,
+            unreadable_rows=unreadable_rows,
+        )
         return result
+
+    def _scroll_grid_to(self, grid: Any, row: int) -> None:
+        """Scroll an ALV grid so the requested row is on screen.
+
+        Some grids answer GetCellValue only for their visible rows. The scroll
+        is best effort: grids without FirstVisibleRow support are left alone.
+        """
+        try:
+            first = grid.FirstVisibleRow
+            if not isinstance(first, int):
+                return
+            visible = getattr(grid, "VisibleRowCount", None)
+            if isinstance(visible, int) and first <= row < first + visible:
+                return
+            grid.FirstVisibleRow = row
+        except Exception:
+            logger.debug("Grid does not support FirstVisibleRow scrolling", exc_info=True)
+
+    def _add_paging_info(self, result: Dict[str, Any], end_row: int,
+                         unreadable_cells: int = 0,
+                         unreadable_rows: Optional[List[int]] = None) -> None:
+        """Add truncation and readability flags to a read result.
+
+        truncated / next_start_row say whether more rows exist beyond the ones
+        returned. unreadable_cells counts the cells the grid refused to read
+        (they are None in the data), unreadable_rows lists the rows where
+        every column was refused.
+        """
+        unreadable_rows = unreadable_rows or []
+        data_was_read = not result.get("columns_only", False)
+        total = result.get("total_rows", 0) or 0
+        truncated = data_was_read and end_row < total
+        result["truncated"] = truncated
+        result["next_start_row"] = end_row if truncated else None
+        result["unreadable_cells"] = unreadable_cells
+        result["unreadable_rows"] = unreadable_rows
+        warnings = []
+        if unreadable_rows:
+            warnings.append(
+                f"{len(unreadable_rows)} of {result.get('rows_returned', 0)} rows came back "
+                "without values: the grid refused every cell read. It may expose only its "
+                "visible rows; narrow the selection or read the rows that are on screen."
+            )
+        elif unreadable_cells:
+            warnings.append(
+                f"{unreadable_cells} cells could not be read and are null."
+            )
+        if warnings:
+            result["warnings"] = warnings
 
     def _read_table_control(self, table, table_id: str, max_rows: int,
                             col_filter: List[str] = None,
@@ -335,6 +404,7 @@ class TablesMixin:
         }
         if columns_only:
             result["columns_only"] = True
+        self._add_paging_info(result, end_row=start_position + len(data))
         return result
 
     def get_alv_toolbar(self, grid_id: str) -> Dict[str, Any]:

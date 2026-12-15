@@ -17,7 +17,7 @@ This project is intentionally focused on **real SAP GUI automation**, not browse
 
 ## Current Release Shape
 
-The current public release is **`0.2.0`**.
+The current public release is **`0.3.0`**.
 
 That means:
 
@@ -26,7 +26,7 @@ That means:
 - MCP `stdio` (default) and `streamable HTTP` transports
 - interactive MCP client usage only
 
-The server currently exposes **57 MCP tools** plus built-in MCP instructions and a `docs://sap-gui-guide` resource.
+The server currently exposes **59 MCP tools** plus built-in MCP instructions and a `docs://sap-gui-guide` resource.
 
 ## Why This Exists
 
@@ -47,12 +47,14 @@ The current strengths are:
 - strong SAP GUI coverage across fields, tables, ALV grids, trees, menus, and popups
 - discovery-first workflows that reduce brittle hardcoded IDs
 - safety controls: read-only mode, transaction blocklists/allowlists, tag-based policy profiles, and save confirmation via elicitation-capable clients
+- error reporting that names the cause: attach errors list the sessions that can be used, writes blocked by a popup come back as `blocked_by_popup`, toolbar buttons missing behind a small window point to `sap_window`
+- a wait primitive (`sap_wait_for`) for busy sessions, screen and status changes, and popups
 - built-in MCP guidance so clients start with better navigation patterns
 - unit-tested server and controller behavior
 
 ## What It Is Not Trying To Be Yet
 
-`0.2.0` is not yet:
+`0.3.0` is not yet:
 
 - a remote multi-user SAP automation service
 - a Fiori or browser automation product

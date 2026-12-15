@@ -32,6 +32,7 @@ from .models import (  # noqa: F401
 )
 from .tables import TablesMixin
 from .trees import TreesMixin
+from .window import WindowMixin
 
 
 class SAPGUIController(
@@ -39,6 +40,7 @@ class SAPGUIController(
     TablesMixin,
     TreesMixin,
     DiscoveryMixin,
+    WindowMixin,
     SAPGUIControllerBase,
 ):
     """
@@ -54,6 +56,7 @@ class SAPGUIController(
     - TablesMixin: ALV grid + TableControl reading, selection, cell ops
     - TreesMixin: tree reading, expand/collapse, node interaction
     - DiscoveryMixin: popups, toolbars, shell, screen elements, screenshots
+    - WindowMixin: state of the SAP GUI window (maximize, restore, activate)
 
     Example usage:
         controller = SAPGUIController()

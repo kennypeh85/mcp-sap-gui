@@ -14,22 +14,26 @@ The build attached with `sap_connect_existing` for reads and single actions and 
 multi-step flows in own COM scripts, so most items below are gaps that made the server get
 bypassed, not defects hit inside it.
 
+**Status in 0.3.0:** L3 (hints), L6, L8, L10, L11 and L12 are fixed - see the *Fixed in 0.3.0*
+lines. The limitation text keeps the 0.2.0 behaviour for reference; the other items are still
+open.
+
 ## Summary
 
-| ID | Area | Limitation in 0.2.0 | Workaround used | Source | Planned fix |
+| ID | Area | Limitation in 0.2.0 | Workaround used | Source | Fix |
 |---|---|---|---|---|---|
 | L1 | Logon | `sap_connect` returns before the logon has completed | Poll for the session and the user name | field / code | Wait for logon, report logon errors |
 | L2 | Credentials | One credential set per server (`.env`) | Log on by hand, attach | field | Credentials per logon entry, elicitation fallback |
-| L3 | Attach | Index-only selection, empty connections still count, no scripting-disabled hint | Attach by index after opening a new connection | field / code | Select by system, skip empty connections, explicit hints |
+| L3 | Attach | Index-only selection, empty connections still count, no scripting-disabled hint | Attach by index after opening a new connection | field / code | **Fixed in 0.3.0:** errors name the cause and list the sessions that can be attached. Selection by system name and skipping empty connections remain open |
 | L4 | Native dialogs | File dialogs and SAP GUI Security prompts hang or fail calls | Win32 helper pressing the dialog button | field | Dialog detection, call timeout, clear error |
 | L5 | ABAP editor | No tool loads a source file into SE38 | Menu route plus native-dialog helper | field | `sap_abap_upload_source` |
-| L6 | Window state | Minimized window: toolbar buttons unreachable, tooltips empty | Maximize the window through Win32 | field | `sap_window` plus a hint in the error |
+| L6 | Window state | Minimized window: toolbar buttons unreachable, tooltips empty | Maximize the window through Win32 | field | **Fixed in 0.3.0:** `sap_window` plus a hint in the error |
 | L7 | Large reads | Table, list and source reads land in the tool result | Scripts writing files | field | `save_to` option, compact output |
-| L8 | Grid reads | Unreadable cells become `null`; no paging for grids that answer visible rows only | Narrow the selection, read per page | field / code | Page where supported, flag unreadable and truncated rows |
+| L8 | Grid reads | Unreadable cells become `null`; no paging for grids that answer visible rows only | Narrow the selection, read per page | field / code | **Fixed in 0.3.0:** unreadable cells and truncation are flagged, `start_row` scrolls grids that support it |
 | L9 | Discovery | Starts at `wnd[0]/usr`, no name filter, labels share the field name | Address grids by known ID | field / code | Probe `wnd[0]`, name filter, label-to-field helper |
-| L10 | Popups | Writes behind an open dialog are swallowed; cancel has one fallback | Read the popup before every write | field / code | `blocked_by_popup`, wider cancel fallback |
-| L11 | Destructive keys | `Shift+F2` deletes an object on SE38 / SE11 initial screens | Cancel the dialog with `F12` | field | Guard or document |
-| L12 | Waiting | No wait primitive; reads after a key can hit "session is busy" | Poll `Busy` and the status bar | field / code | `sap_wait_for` |
+| L10 | Popups | Writes behind an open dialog are swallowed; cancel has one fallback | Read the popup before every write | field / code | **Fixed in 0.3.0:** `blocked_by_popup`, wider cancel fallback |
+| L11 | Destructive keys | `Shift+F2` deletes an object on SE38 / SE11 initial screens | Cancel the dialog with `F12` | field | **Fixed in 0.3.0:** `sap_send_key` refuses the key there unless `confirm=true` |
+| L12 | Waiting | No wait primitive; reads after a key can hit "session is busy" | Poll `Busy` and the status bar | field / code | **Fixed in 0.3.0:** `sap_wait_for` |
 | L13 | Flows | One call is one action | Scripts, `sap_set_batch_fields` | field | `sap_run_steps` batch |
 
 ## Details
@@ -62,6 +66,12 @@ Field fact behind the last point: `sapgui/user_scripting` is a runtime parameter
 connections opened after it was changed. A connection that was already open stayed
 `DisabledByServer` with `Children.Count = 0`; only a newly opened connection was scriptable.
 
+**Fixed in 0.3.0.** The attach error names the connection and the cause: a connection without a
+session says so and lists the sessions that can be attached (connection, session, system, client,
+user, transaction), a connection with scripting disabled reports that and explains that the
+parameter applies to connections opened afterwards, an index outside the range prints the real
+range. The agent can still select by index only; empty connections still count.
+
 ### L4 - Native Windows dialogs
 
 File Open / Save dialogs (ABAP editor upload, `GUI_DOWNLOAD`) and the SAP GUI Security prompt
@@ -90,6 +100,12 @@ the overflow, a button such as `wnd[0]/tbar[1]/btn[8]` is absent from the elemen
 tooltips read `None`. Grid and editor reads are unreliable while minimized. The server has no
 tool to place the window.
 
+**Fixed in 0.3.0.** `sap_window(action="maximize")` places the window (`restore`, `minimize`,
+`activate` and a state-only read exist as well). When a toolbar button, menu or element below
+`tbar` / `mbar` is not found, the error carries a `hint` that names the window state as the
+likely cause. Tested against a real window; the SAP-specific symptom was not re-run on a live
+system.
+
 ### L7 - Large reads land in the tool result
 
 `sap_read_table` (capped by `max_table_rows`, 500 by default), `sap_read_textedit` and
@@ -104,6 +120,12 @@ scripts that wrote files.
   (first page) and the ATC result list (30 visible rows of 710; that grid has neither
   `FirstVisibleRow` nor a vertical scrollbar and rejects PageDown). The server does not page and
   does not mark the result as truncated.
+
+**Fixed in 0.3.0.** `sap_read_table` returns `truncated` and `next_start_row` on both table types,
+and `unreadable_cells` / `unreadable_rows` plus a warning when the grid refused cells. `start_row`
+sets `FirstVisibleRow` on grids that scroll, so a grid that answers visible rows only can be read
+page by page. A grid without scrollbar and `FirstVisibleRow` (the ATC list above) still cannot be
+paged: its rows then come back as unreadable and the warning says so.
 
 ### L9 - Discovery scope
 
@@ -120,10 +142,23 @@ which makes "the input field next to this label" a manual match.
   Some dialogs reject `F12` ("The virtual key is not enabled", COM error 617); there is no
   further fallback to a Cancel button.
 
+**Fixed in 0.3.0.** `sap_set_field`, `sap_press_button`, `sap_select_menu`, the checkbox, radio
+button, combobox and tab selectors, `sap_set_batch_fields` and `sap_set_textedit` read the topmost
+window first and return `status: blocked_by_popup` with the popup summary; nothing is sent to
+`wnd[0]`. Writes that address the popup itself pass. The cancel fallback tries `F12`, `F3`,
+`Shift+F3` in that order, sends the next key only while the popup is still open, and returns an
+error with `keys_tried` when none closes it (also when the popup state cannot be read after a
+key). `sap_wait_for(popup=true)` and `no_popup=true` cover the waiting side.
+
 ### L11 - `Shift+F2` deletes objects
 
 On the SE38 and SE11 initial screens `Shift+F2` is *Delete program / object*. The key is a
 normal `sap_send_key` value; only Save asks for confirmation.
+
+**Fixed in 0.3.0.** `sap_send_key` reads the transaction and the object name field before it
+sends `Shift+F2`. On an SE38 / SE11 initial screen with an object name entered it refuses the key
+with an explanation and the hint to send it again with `confirm=true`; when the screen cannot be
+read it refuses as well. Other screens are not affected.
 
 ### L12 - No wait primitive
 
@@ -131,6 +166,17 @@ normal `sap_send_key` value; only Save asks for confirmation.
 is busy processing a previous request"; otherwise it may read the previous screen. Field rule:
 a step is complete when `Busy` has cleared **and** the status-bar text has changed from the
 value captured before the step - a success text can be the previous step's.
+
+**Fixed in 0.3.0.** `sap_wait_for` waits until the session is no longer busy (`busy_timeout`,
+then an error) and, when asked, until the screen changed (`screen_change`: transaction, program,
+screen number, active window or title), the status-bar message changed (`status_change`) or a
+popup appeared or closed (`popup`, `no_popup`). It returns `timed_out` with the current screen
+and popup state. It compares with its own first read, which can already show the new screen
+when SAP finished quickly; pass the screen read before the action as `previous_screen` (the
+`screen` object that `sap_send_key` and `sap_execute_transaction` return, or the result of
+`sap_get_screen_info`) to measure the change from before the action. `timed_out_reason` tells a
+condition that was not met (`condition_not_met`) from SAP becoming busy again
+(`sap_still_busy`).
 
 ### L13 - One call is one action
 
@@ -173,15 +219,20 @@ nothing" reports.
   find by hand.
 - Screenshots through SAP GUI's own `HardCopy`: the SAP window only, never the user's desktop.
 
-## Proposed changes, in order of value for effort
+## Changes, in order of value for effort
 
-1. Attach and connection errors with explicit hints, skip empty connections, fix the
-   `0--1` range (L3).
+Done in 0.3.0:
+
+1. Attach and connection errors with explicit hints (L3, partly - selection by system name and
+   skipping empty connections are open).
 2. Write tools report `blocked_by_popup` with the popup summary; wider cancel fallback (L10).
 3. `sap_wait_for` for busy, screen change, status change, popup (L12).
-4. `sap_window` to maximize, restore, activate (L6).
+4. `sap_window` to maximize, restore, minimize, activate (L6).
 5. Grid reads flag unreadable rows and truncation, page where the grid supports it (L8).
-6. Guard or document `Shift+F2` on object initial screens (L11).
+6. `Shift+F2` guard on object initial screens (L11).
+
+Open:
+
 7. Native dialog listing with an optional button press, call timeout, `0x80010002` mapping (L4).
 8. `save_to` for large reads (L7); discovery from `wnd[0]` with a name filter (L9).
 9. Wait for logon in `sap_connect` (L1); credentials per logon entry (L2).

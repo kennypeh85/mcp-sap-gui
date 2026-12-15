@@ -1,6 +1,6 @@
 # Tool Catalog
 
-`mcp-sap-gui` currently exposes **57 MCP tools**.
+`mcp-sap-gui` currently exposes **59 MCP tools**.
 
 Two practical rules:
 
@@ -32,7 +32,7 @@ Preferred usage: use `sap_connect_existing` when the user is already logged in t
 | Tool | Description |
 |------|-------------|
 | `sap_connect` | Connect to an SAP system by SAP Logon entry name. Credentials resolved from `.env` file — passwords never appear in MCP |
-| `sap_connect_existing` | Attach to an already open SAP session |
+| `sap_connect_existing` | Attach to an already open SAP session. The error names the cause when it fails: a connection without a session lists the sessions that can be attached, a connection with scripting disabled says so |
 | `sap_list_connections` | List all currently open SAP connections and sessions |
 | `sap_get_session_info` | Get current session metadata like system, client, user, transaction, and screen |
 | `sap_disconnect` | Disconnect from the current SAP session (detaches attached sessions, closes owned sessions) |
@@ -43,8 +43,10 @@ Preferred usage: use `sap_connect_existing` when the user is already logged in t
 | Tool | Description |
 |------|-------------|
 | `sap_execute_transaction` | Execute a transaction code such as `MM03`, `VA01`, or `/SCWM/MON` subject to the active transaction policy |
-| `sap_send_key` | Send SAP keys such as `Enter`, function keys, `Back`, or `Save`; `F11` / `Save` requires explicit confirmation via elicitation-capable clients |
+| `sap_send_key` | Send SAP keys such as `Enter`, function keys, `Back`, or `Save`; `F11` / `Save` requires explicit confirmation via elicitation-capable clients; `Shift+F2` is refused on the SE38 / SE11 initial screens (it deletes the entered object without a dialog) unless `confirm=true` |
 | `sap_get_screen_info` | Read current screen info including transaction, program, screen number, title, status, and active window |
+| `sap_wait_for` | Wait until SAP is no longer busy, then optionally until the screen changed (`screen_change`), the status-bar message changed (`status_change`) or a popup appeared or closed (`popup`, `no_popup`). Pass the screen read before the action as `previous_screen` so the change is measured from before that action. Returns `timed_out`, `timed_out_reason` and the current screen and popup state |
+| `sap_window` | Read the SAP window state, or `maximize`, `restore`, `minimize`, `activate` it. Maximize first when toolbar buttons or grid cells are not found in a small or minimized window |
 
 ## Fields And UI Elements
 
@@ -64,6 +66,11 @@ Preferred usage: use `sap_connect_existing` when the user is already logged in t
 | `sap_set_textedit` | Set a multiline text editor |
 | `sap_set_focus` | Set focus to a screen element |
 
+SAP swallows field, button and menu writes that arrive while a popup is open, without any
+error. The write tools in this section therefore check the topmost window first and return
+`status: blocked_by_popup` together with the popup content; answer the popup with
+`sap_handle_popup` and send the call again. Writes that address the popup itself pass.
+
 ## Tables And Grids
 
 `sap_read_table` auto-detects whether the control is:
@@ -75,7 +82,7 @@ Preferred usage: use `sap_connect_existing` when the user is already logged in t
 
 | Tool | Description |
 |------|-------------|
-| `sap_read_table` | Read rows and columns from a table or grid |
+| `sap_read_table` | Read rows and columns from a table or grid. `truncated` and `next_start_row` say whether more rows exist; `unreadable_cells` / `unreadable_rows` count cells the grid refused to read |
 | `sap_select_table_row` | Select a row |
 | `sap_double_click_cell` | Double-click a cell |
 | `sap_modify_cell` | Modify an editable cell |
@@ -108,7 +115,7 @@ Preferred usage: use `sap_connect_existing` when the user is already logged in t
 | Tool | Description |
 |------|-------------|
 | `sap_get_popup_window` | Read popup title, text, buttons, and classification so the agent can tell confirmation from information or input-required dialogs |
-| `sap_handle_popup` | Read and act on popups in one call, including `confirm`, `cancel`, `press`, and safe `auto` handling with post-action verification |
+| `sap_handle_popup` | Read and act on popups in one call, including `confirm`, `cancel`, `press`, and safe `auto` handling with post-action verification. `cancel` without a cancel button tries `F12`, `F3`, `Shift+F3` in that order and only while the popup is still open |
 | `sap_get_toolbar_buttons` | List standard SAP toolbar buttons |
 | `sap_read_shell_content` | Read content from shell-based controls such as HTML viewers |
 
@@ -156,10 +163,23 @@ Preferred usage: use `sap_connect_existing` when the user is already logged in t
 
 ### Popup Handling
 
-1. Check `active_window` in tool responses
+1. Check `active_window` in the response of keys and transactions
 2. If it is not `wnd[0]`, call `sap_get_popup_window`
 3. Use the popup `classification` before acting; `input_required` and risky `confirmation` popups should usually stay human- or agent-reviewed
 4. Use `sap_handle_popup(action="auto")` only for clearly informational popups you want dismissed safely
+5. A write tool that answers `status: blocked_by_popup` has not changed anything: answer the popup and send the same call again
+
+### Waiting For SAP
+
+1. Send the key, button, menu or transaction
+2. Call `sap_wait_for(screen_change=true, status_change=true, previous_screen=<screen read before the action>)` instead of a fixed sleep; `sap_send_key` and `sap_execute_transaction` return that `screen` object
+3. `timed_out: true` means the condition did not hold in time (`timed_out_reason` says whether SAP was still busy); the response still carries the current screen and popup state
+
+### Small Or Minimized Window
+
+1. When `sap_get_toolbar_buttons` lists only an overflow button, tooltips are empty or a toolbar button is not found, call `sap_window`
+2. `sap_window(action="maximize")`, then repeat the call
+3. Errors carry a `hint` when the window state is the likely cause
 
 ### Table Handling
 
