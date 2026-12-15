@@ -199,3 +199,4 @@ correct tool sequence for patterns that are easy to get wrong.
 
 - [Client Setup Guide](CLIENTS.md)
 - [Overview](OVERVIEW.md)
+- [Known Limitations And Field Notes](KNOWN-LIMITATIONS.md)
